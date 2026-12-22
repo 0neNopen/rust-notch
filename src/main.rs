@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use rust_notch::config::{default_app_data_dir, load_config_from_path};
 use rust_notch::core::events::{AppEvent, MediaCommand, TrayCommand, UiAction};
-use rust_notch::core::state::{ActiveTab, NotchPhase, NotchState};
-use rust_notch::platform::drag_drop::{register_drop_target, start_file_drag_out};
+use rust_notch::core::state::{clamp_shelf_scroll, ActiveTab, NotchPhase, NotchState};
+use rust_notch::platform::drag_drop::{register_drop_target, start_file_drag_out, DropTargetGuard};
 use rust_notch::platform::icons::IconWorker;
 use rust_notch::platform::media::MediaWorker;
 use rust_notch::platform::system::SystemWorker;
@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const DRAG_THRESHOLD_DIP: f32 = 6.0;
 const WORKING_SET_TRIM_COOLDOWN_MS: u64 = 30_000;
 const WM_LBUTTONUP_MSG: usize = 0x0202;
+#[cfg(test)]
 const WM_LBUTTONDBLCLK_MSG: usize = 0x0203;
 const WM_RBUTTONUP_MSG: usize = 0x0205;
 const WM_CONTEXTMENU_MSG: usize = 0x007B;
@@ -51,6 +52,14 @@ impl OleGuard {
 impl Drop for OleGuard {
     fn drop(&mut self) {
         unsafe { OleUninitialize() };
+    }
+}
+
+struct DragOutFlagGuard<'a>(&'a DropTargetGuard);
+
+impl Drop for DragOutFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_in_drag_out(false);
     }
 }
 
@@ -132,9 +141,14 @@ fn map_click_target_to_event(target: HitTarget, is_selecting: bool) -> Option<Ap
 fn classify_tray_message(lparam: usize) -> Option<TrayMessageAction> {
     match lparam & 0xFFFF {
         WM_RBUTTONUP_MSG | WM_CONTEXTMENU_MSG => Some(TrayMessageAction::ShowMenu),
-        WM_LBUTTONUP_MSG | WM_LBUTTONDBLCLK_MSG => Some(TrayMessageAction::ToggleVisible),
+        WM_LBUTTONUP_MSG => Some(TrayMessageAction::ToggleVisible),
         _ => None,
     }
+}
+
+fn superseded_thumbnail_key(prev: Option<&str>, next: Option<&str>) -> Option<String> {
+    let old = prev?;
+    (next != Some(old)).then(|| old.to_string())
 }
 
 fn debug_log_path() -> PathBuf {
@@ -186,11 +200,13 @@ struct AppContext<'a> {
     window: &'a OverlayWindow,
     renderer: &'a mut Renderer,
     tray: &'a TrayIcon,
+    drop_target: &'a DropTargetGuard,
     icon_worker: &'a IconWorker,
     media_worker: &'a MediaWorker,
     system_worker: &'a SystemWorker,
     stats_active: &'a Arc<AtomicBool>,
     last_layout: LayoutSnapshot,
+    last_shelf_max_scroll: f32,
     hovered: Option<HitTarget>,
     pointer: PointerTracker,
     last_trim_ms: Option<u64>,
@@ -243,10 +259,16 @@ impl AppContext<'_> {
                 }
             }
             AppEvent::PointerDown { x_dip, y_dip } => {
+                if self.state.phase() == NotchPhase::Hidden {
+                    return;
+                }
                 let hit = hit_test(&self.last_layout, x_dip, y_dip);
                 self.pointer.on_down(hit, (x_dip, y_dip));
             }
             AppEvent::PointerUp { x_dip, y_dip } => {
+                if self.state.phase() == NotchPhase::Hidden {
+                    return;
+                }
                 let hit = hit_test(&self.last_layout, x_dip, y_dip);
                 if let Some(clicked_target) = self.pointer.on_up(hit) {
                     if let Some(mapped) =
@@ -277,16 +299,36 @@ impl AppContext<'_> {
                 height,
                 bgra,
             } => {
-                self.renderer
-                    .upload_rgba_bitmap(&path.to_string_lossy(), width, height, &bgra);
-                self.dispatch_state_event(AppEvent::IconLoaded {
-                    path,
-                    width,
-                    height,
-                    bgra,
-                });
-                if self.state.phase() != NotchPhase::Hidden {
-                    self.dirty = true;
+                let key = path.to_string_lossy();
+                self.renderer.upload_rgba_bitmap(&key, width, height, &bgra);
+                if key.starts_with("media:thumb:") {
+                    let phase = self.state.phase();
+                    let visible_media = phase == NotchPhase::Compact
+                        || (phase == NotchPhase::Expanded
+                            && self.state.active_tab() == ActiveTab::Music);
+                    if visible_media {
+                        self.dirty = true;
+                    }
+                } else {
+                    self.dispatch_state_event(AppEvent::IconLoaded {
+                        path,
+                        width,
+                        height,
+                        bgra,
+                    });
+                    if self.state.phase() != NotchPhase::Hidden {
+                        self.dirty = true;
+                    }
+                }
+            }
+            AppEvent::MediaUpdated(media) => {
+                let prev_thumb = self.state.media().thumbnail_key.clone();
+                self.dispatch_state_event(AppEvent::MediaUpdated(media));
+                if let Some(old_key) = superseded_thumbnail_key(
+                    prev_thumb.as_deref(),
+                    self.state.media().thumbnail_key.as_deref(),
+                ) {
+                    self.renderer.remove_bitmap(&old_key);
                 }
             }
             AppEvent::DisplayChanged { dpi_scale } => {
@@ -329,6 +371,7 @@ impl AppContext<'_> {
 
         let is_media = matches!(event, AppEvent::MediaUpdated(_));
         let is_stats = matches!(event, AppEvent::StatsUpdated(_));
+        let is_wheel = matches!(event, AppEvent::MouseWheel { .. });
         let prev_media = is_media.then(|| self.state.media().clone());
         let prev_stats = is_stats.then(|| self.state.stats().clone());
         let force_dirty = matches!(
@@ -338,6 +381,10 @@ impl AppContext<'_> {
 
         let now_ms = self.now_ms();
         let actions = self.state.handle_event(event, now_ms);
+        if is_wheel {
+            self.state.shelf_scroll_y =
+                clamp_shelf_scroll(self.state.shelf_scroll_y, self.last_shelf_max_scroll);
+        }
 
         let phase_changed = self.state.phase() != prev_phase;
         let visual_changed = phase_changed
@@ -378,9 +425,12 @@ impl AppContext<'_> {
                 }
                 UiAction::StartDragOut(paths) => {
                     self.window.set_raw_input_enabled(false);
+                    self.drop_target.set_in_drag_out(true);
+                    let drag_guard = DragOutFlagGuard(self.drop_target);
                     if let Err(err) = start_file_drag_out(&paths) {
                         tracing::warn!(?err, "start_file_drag_out failed");
                     }
+                    drop(drag_guard);
                     self.window
                         .set_raw_input_enabled(self.state.raw_input_should_be_active());
                     self.clear_hover(true);
@@ -446,6 +496,16 @@ impl AppContext<'_> {
                 self.scale,
             );
             self.last_layout = compute_layout(self.state, &outline, self.scale);
+            if self.state.phase() == NotchPhase::Expanded
+                && self.state.active_tab() == ActiveTab::Shelf
+                && self.last_layout.body_clip.w > 0.0
+                && self.last_layout.body_clip.h > 0.0
+            {
+                self.last_shelf_max_scroll =
+                    (self.last_layout.shelf_content_height - self.last_layout.body_clip.h).max(0.0);
+                self.state.shelf_scroll_y =
+                    clamp_shelf_scroll(self.state.shelf_scroll_y, self.last_shelf_max_scroll);
+            }
             self.window.apply_outline_region(&outline);
             if let Err(err) = self
                 .renderer
@@ -507,7 +567,7 @@ fn run() -> Result<()> {
     let (w_px, h_px) = window.size_px();
     let mut renderer = Renderer::new(window.hwnd(), w_px, h_px, window.dpi_scale())?;
     let tray = TrayIcon::create(window.hwnd())?;
-    let _drop_target = register_drop_target(window.hwnd(), tx.clone())?;
+    let drop_target = register_drop_target(window.hwnd(), tx.clone())?;
 
     let icon_worker = IconWorker::spawn(window.hwnd(), tx.clone());
     let media_worker = MediaWorker::spawn(window.hwnd(), tx.clone());
@@ -527,11 +587,13 @@ fn run() -> Result<()> {
         window: &window,
         renderer: &mut renderer,
         tray: &tray,
+        drop_target: &drop_target,
         icon_worker: &icon_worker,
         media_worker: &media_worker,
         system_worker: &system_worker,
         stats_active: &stats_active,
         last_layout: LayoutSnapshot::default(),
+        last_shelf_max_scroll: 0.0,
         hovered: None,
         pointer: PointerTracker::default(),
         last_trim_ms: None,
@@ -661,11 +723,26 @@ mod tests {
             classify_tray_message(WM_LBUTTONUP_MSG),
             Some(TrayMessageAction::ToggleVisible)
         );
-        assert_eq!(
-            classify_tray_message(WM_LBUTTONDBLCLK_MSG),
-            Some(TrayMessageAction::ToggleVisible)
-        );
+        assert_eq!(classify_tray_message(WM_LBUTTONDBLCLK_MSG), None);
         assert_eq!(classify_tray_message(0x0200), None); // WM_MOUSEMOVE
+    }
+
+    #[test]
+    fn superseded_thumbnail_key_returns_old_only_when_replaced_or_cleared() {
+        assert_eq!(
+            superseded_thumbnail_key(Some("media:thumb:1"), Some("media:thumb:2")),
+            Some("media:thumb:1".to_string())
+        );
+        assert_eq!(
+            superseded_thumbnail_key(Some("media:thumb:1"), None),
+            Some("media:thumb:1".to_string())
+        );
+        assert_eq!(
+            superseded_thumbnail_key(Some("media:thumb:1"), Some("media:thumb:1")),
+            None
+        );
+        assert_eq!(superseded_thumbnail_key(None, Some("media:thumb:1")), None);
+        assert_eq!(superseded_thumbnail_key(None, None), None);
     }
 
     #[test]

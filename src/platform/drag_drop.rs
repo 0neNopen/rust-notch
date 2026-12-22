@@ -3,7 +3,9 @@ use std::ffi::OsString;
 use std::mem::{size_of, ManuallyDrop};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use windows::core::{implement, Error, Ref, Result, BOOL, HRESULT};
 use windows::Win32::Foundation::{
@@ -220,6 +222,7 @@ struct NotchDropTarget {
     hwnd: HWND,
     tx: Sender<AppEvent>,
     accepted: Cell<bool>,
+    in_drag_out: Arc<AtomicBool>,
 }
 
 impl IDropTarget_Impl for NotchDropTarget_Impl {
@@ -230,6 +233,15 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         _pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        if self.in_drag_out.load(Ordering::Acquire) {
+            self.accepted.set(false);
+            if !pdweffect.is_null() {
+                unsafe {
+                    *pdweffect = DROPEFFECT_NONE;
+                }
+            }
+            return Ok(());
+        }
         let allowed = if pdweffect.is_null() {
             DROPEFFECT_NONE
         } else {
@@ -281,6 +293,15 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         _pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
+        if self.in_drag_out.load(Ordering::Acquire) {
+            self.accepted.set(false);
+            if !pdweffect.is_null() {
+                unsafe {
+                    *pdweffect = DROPEFFECT_NONE;
+                }
+            }
+            return Ok(());
+        }
         let was_accepted = self.accepted.replace(false);
         let allowed = if pdweffect.is_null() {
             DROPEFFECT_NONE
@@ -313,7 +334,15 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
 /// RAII registration guard that revokes `IDropTarget` from `hwnd` when dropped.
 pub struct DropTargetGuard {
     hwnd: HWND,
+    in_drag_out: Arc<AtomicBool>,
     _target: IDropTarget,
+}
+
+impl DropTargetGuard {
+    /// Marks whether an outbound Shelf drag is active so self-drops are rejected.
+    pub fn set_in_drag_out(&self, active: bool) {
+        self.in_drag_out.store(active, Ordering::Release);
+    }
 }
 
 impl Drop for DropTargetGuard {
@@ -327,15 +356,18 @@ impl Drop for DropTargetGuard {
 /// Registers an OLE `IDropTarget` accepting `CF_HDROP` (`TYMED_HGLOBAL`) file drops on `hwnd`.
 /// The caller must have initialized OLE on the current thread (e.g. `OleInitialize`).
 pub fn register_drop_target(hwnd: HWND, tx: Sender<AppEvent>) -> Result<DropTargetGuard> {
+    let in_drag_out = Arc::new(AtomicBool::new(false));
     let target: IDropTarget = NotchDropTarget {
         hwnd,
         tx,
         accepted: Cell::new(false),
+        in_drag_out: Arc::clone(&in_drag_out),
     }
     .into();
     unsafe { RegisterDragDrop(hwnd, &target)? };
     Ok(DropTargetGuard {
         hwnd,
+        in_drag_out,
         _target: target,
     })
 }
@@ -602,6 +634,7 @@ mod tests {
             hwnd: HWND::default(),
             tx,
             accepted: Cell::new(false),
+            in_drag_out: Arc::new(AtomicBool::new(false)),
         }
         .into();
 
@@ -655,6 +688,7 @@ mod tests {
             hwnd: HWND::default(),
             tx,
             accepted: Cell::new(false),
+            in_drag_out: Arc::new(AtomicBool::new(false)),
         }
         .into();
 
@@ -726,5 +760,60 @@ mod tests {
             unsafe { data_object.GetCanonicalFormatEtc(&fmt, std::ptr::null_mut()) },
             E_INVALIDARG
         );
+    }
+
+    #[test]
+    fn drop_target_rejects_self_drag_when_in_drag_out_is_active() {
+        let (tx, rx) = mpsc::channel();
+        let in_drag_out = Arc::new(AtomicBool::new(true));
+        let target: IDropTarget = NotchDropTarget {
+            hwnd: HWND::default(),
+            tx,
+            accepted: Cell::new(false),
+            in_drag_out: Arc::clone(&in_drag_out),
+        }
+        .into();
+
+        let paths = vec![PathBuf::from(r"C:\Temp\self_drag.txt")];
+        let data_object: IDataObject = FileDataObject {
+            hdrop_bytes: pack_hdrop_bytes(&paths),
+        }
+        .into();
+
+        let pt = POINTL { x: 0, y: 0 };
+        let mut effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0);
+        unsafe {
+            target
+                .DragEnter(&data_object, MK_LBUTTON, pt, &mut effect)
+                .unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert!(rx.try_recv().is_err());
+
+        effect = DROPEFFECT_COPY;
+        unsafe {
+            target.DragOver(MK_LBUTTON, pt, &mut effect).unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+
+        effect = DROPEFFECT_COPY;
+        unsafe {
+            target
+                .Drop(&data_object, MODIFIERKEYS_FLAGS(0), pt, &mut effect)
+                .unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert!(rx.try_recv().is_err());
+
+        // Once outbound drag ends, normal external drops are accepted again.
+        in_drag_out.store(false, Ordering::Release);
+        effect = DROPEFFECT_COPY;
+        unsafe {
+            target
+                .DragEnter(&data_object, MK_LBUTTON, pt, &mut effect)
+                .unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_COPY);
+        assert_eq!(rx.try_recv().unwrap(), AppEvent::DragEnter);
     }
 }

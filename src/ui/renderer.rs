@@ -372,6 +372,15 @@ impl BitmapCache {
         self.entries.get(key).and_then(|e| e.bitmap.as_ref())
     }
 
+    fn remove(&mut self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        let removed_entry = self.entries.remove(key).is_some();
+        let removed_tracked = self.tracker.remove(key);
+        removed_entry || removed_tracked
+    }
+
     fn clear_gpu_handles(&mut self) {
         let mut drop_keys = Vec::new();
         for (key, entry) in self.entries.iter_mut() {
@@ -704,6 +713,11 @@ impl Renderer {
         };
         self.bitmap_cache
             .insert(&gpu.d2d_context, key, width, height, bgra_premul);
+    }
+
+    /// Removes a cached icon or album-art bitmap and releases its tracked bytes.
+    pub fn remove_bitmap(&mut self, key: &str) {
+        self.bitmap_cache.remove(key);
     }
 
     /// Renders a single frame, calling `Present(1, 0)` and `dcomp_device.Commit()`.
@@ -3122,5 +3136,46 @@ mod tests {
         assert!(!renderer.bitmap_cache.entries.contains_key("large-ghost"));
         assert!(!renderer.bitmap_cache.tracker.contains("large-ghost"));
         assert_eq!(renderer.bitmap_cache.tracker.total_bytes(), 64 + 64);
+    }
+
+    #[test]
+    fn bitmap_cache_remove_clears_entries_tracker_and_total_bytes() {
+        let mut cache = BitmapCache::new(8, 1024);
+        let entry_a = CachedBitmap {
+            width: 4,
+            height: 4,
+            pixels: Some(vec![0u8; 64]),
+            bitmap: None,
+        };
+        let entry_b = CachedBitmap {
+            width: 4,
+            height: 4,
+            pixels: Some(vec![1u8; 64]),
+            bitmap: None,
+        };
+        cache.entries.insert("media:thumb:1".to_string(), entry_a);
+        cache.tracker.record("media:thumb:1", 128);
+        cache.entries.insert("media:thumb:2".to_string(), entry_b);
+        cache.tracker.record("media:thumb:2", 128);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.tracker.len(), 2);
+        assert_eq!(cache.tracker.total_bytes(), 256);
+
+        assert!(!cache.remove(""));
+        assert!(!cache.remove("media:thumb:missing"));
+        assert_eq!(cache.tracker.total_bytes(), 256);
+
+        assert!(cache.remove("media:thumb:1"));
+        assert!(!cache.entries.contains_key("media:thumb:1"));
+        assert!(!cache.tracker.contains("media:thumb:1"));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.tracker.len(), 1);
+        assert_eq!(cache.tracker.total_bytes(), 128);
+        assert!(!cache.remove("media:thumb:1"));
+
+        assert!(cache.remove("media:thumb:2"));
+        assert!(cache.entries.is_empty());
+        assert!(cache.tracker.is_empty());
+        assert_eq!(cache.tracker.total_bytes(), 0);
     }
 }

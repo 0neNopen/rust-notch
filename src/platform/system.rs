@@ -326,7 +326,7 @@ impl SystemWorker {
         let nudged_bg = Arc::clone(&stats_nudged);
         let hwnd_raw = hwnd.0 as usize;
 
-        let handle = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("rust-notch-system".to_string())
             .spawn(move || {
                 let target_hwnd = HWND(hwnd_raw as *mut c_void);
@@ -338,13 +338,20 @@ impl SystemWorker {
                     stop_bg,
                     nudged_bg,
                 );
-            })
-            .expect("failed to spawn system polling thread");
+            });
+
+        let handle = match spawned {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!(?err, "failed to spawn system polling thread");
+                None
+            }
+        };
 
         Self {
             stop,
             stats_nudged,
-            handle: Some(handle),
+            handle,
         }
     }
 

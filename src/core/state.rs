@@ -5,6 +5,20 @@ use crate::shelf_store::ShelfStore;
 
 const DEFAULT_TICK_DT_SECS: f32 = 1.0 / 60.0;
 
+/// Clamps a shelf scroll offset to `0.0..=max_scroll`, guarding non-finite values.
+pub fn clamp_shelf_scroll(scroll_y: f32, max_scroll: f32) -> f32 {
+    let safe_max = if max_scroll.is_finite() {
+        max_scroll.max(0.0)
+    } else {
+        0.0
+    };
+    if !scroll_y.is_finite() {
+        0.0
+    } else {
+        scroll_y.clamp(0.0, safe_max)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
     #[default]
@@ -140,7 +154,8 @@ impl NotchState {
             }
             AppEvent::MouseWheel { delta_y } => {
                 if self.phase == NotchPhase::Expanded && self.active_tab == ActiveTab::Shelf {
-                    self.shelf_scroll_y = (self.shelf_scroll_y - delta_y).max(0.0);
+                    let next = self.shelf_scroll_y - delta_y;
+                    self.shelf_scroll_y = if next.is_finite() { next.max(0.0) } else { 0.0 };
                 }
             }
             AppEvent::OutsideClick => {
@@ -720,5 +735,43 @@ mod tests {
         let hidden_actions = state.handle_event(AppEvent::ClickExpand, 20);
         assert_eq!(state.phase(), NotchPhase::Hidden);
         assert!(hidden_actions.is_empty());
+    }
+
+    #[test]
+    fn clamp_shelf_scroll_prevents_overscroll_accumulation_and_phantom_jumps() {
+        assert_eq!(clamp_shelf_scroll(-12.0, 100.0), 0.0);
+        assert_eq!(clamp_shelf_scroll(140.0, 100.0), 100.0);
+        assert_eq!(clamp_shelf_scroll(f32::NAN, 100.0), 0.0);
+        assert_eq!(clamp_shelf_scroll(50.0, f32::NAN), 0.0);
+        assert_eq!(clamp_shelf_scroll(50.0, -20.0), 0.0);
+
+        // Simulate scrolling past the bottom with max_scroll = 100.0:
+        // extra downward notches must clamp to 100.0 so a single upward notch moves off bottom.
+        let mut state = NotchState::new(AppConfig::default(), ShelfStore::empty_in_memory());
+        state.handle_event(AppEvent::ClickExpand, 0);
+        let max_scroll = 100.0;
+        for _ in 0..5 {
+            state.handle_event(AppEvent::MouseWheel { delta_y: -36.0 }, 10);
+            state.shelf_scroll_y = clamp_shelf_scroll(state.shelf_scroll_y, max_scroll);
+        }
+        assert_eq!(state.shelf_scroll_y, 100.0);
+
+        state.handle_event(AppEvent::MouseWheel { delta_y: 36.0 }, 20);
+        state.shelf_scroll_y = clamp_shelf_scroll(state.shelf_scroll_y, max_scroll);
+        assert_eq!(state.shelf_scroll_y, 64.0);
+
+        // Scroll back to bottom, remove items (max_scroll shrinks to 40.0), then re-add (100.0):
+        // clamping after shrink prevents a phantom jump back to 100.0.
+        state.handle_event(AppEvent::MouseWheel { delta_y: -36.0 }, 30);
+        state.shelf_scroll_y = clamp_shelf_scroll(state.shelf_scroll_y, max_scroll);
+        assert_eq!(state.shelf_scroll_y, 100.0);
+
+        let shrunk_max = 40.0;
+        state.shelf_scroll_y = clamp_shelf_scroll(state.shelf_scroll_y, shrunk_max);
+        assert_eq!(state.shelf_scroll_y, 40.0);
+
+        let regrown_max = 100.0;
+        state.shelf_scroll_y = clamp_shelf_scroll(state.shelf_scroll_y, regrown_max);
+        assert_eq!(state.shelf_scroll_y, 40.0);
     }
 }

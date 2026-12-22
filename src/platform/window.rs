@@ -341,6 +341,11 @@ impl OverlayWindow {
         unsafe {
             let _ = ShowWindow(self.hwnd, cmd);
         }
+        if !visible {
+            if let Some(state) = self.try_state() {
+                state.tracking_mouse.set(false);
+            }
+        }
     }
 
     /// Registers or unregisters background mouse Raw Input (`RIDEV_INPUTSINK`) for outside-click
@@ -849,7 +854,12 @@ mod tests {
         win.set_raw_input_enabled(true);
         win.set_raw_input_enabled(true);
         win.set_raw_input_enabled(false);
+        win.try_state()
+            .expect("window state")
+            .tracking_mouse
+            .set(true);
         win.set_visible(false);
+        assert!(!win.try_state().expect("window state").tracking_mouse.get());
         win.post_wake();
     }
 
