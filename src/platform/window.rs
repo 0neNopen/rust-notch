@@ -26,16 +26,16 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetTimer,
+    GetWindowLongPtrW, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW,
     MA_NOACTIVATE, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WHEEL_DELTA, WM_APP,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WHEEL_DELTA, WM_APP, WM_CLOSE,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::core::events::AppEvent;
+use crate::core::events::{AppEvent, TrayCommand};
 use crate::ui::geometry::NotchOutline;
 
 /// Custom message posted to wake `GetMessageW` when cross-thread events arrive.
@@ -194,6 +194,22 @@ struct WindowState {
     tracking_mouse: Cell<bool>,
     raw_input_enabled: Cell<bool>,
     timer_active: Cell<bool>,
+    in_display_change: Cell<bool>,
+}
+
+struct ResetDisplayChangeGuard {
+    hwnd: HWND,
+}
+
+impl Drop for ResetDisplayChangeGuard {
+    fn drop(&mut self) {
+        if unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            let ptr = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *const WindowState;
+            if !ptr.is_null() {
+                unsafe { &*ptr }.in_display_change.set(false);
+            }
+        }
+    }
 }
 
 struct CreateContext {
@@ -231,6 +247,7 @@ impl OverlayWindow {
                 tracking_mouse: Cell::new(false),
                 raw_input_enabled: Cell::new(false),
                 timer_active: Cell::new(false),
+                in_display_change: Cell::new(false),
             })),
         };
 
@@ -270,21 +287,25 @@ impl OverlayWindow {
     }
 
     pub fn dpi_scale(&self) -> f32 {
-        self.state().dpi_scale.get()
+        self.try_state().map(|s| s.dpi_scale.get()).unwrap_or(1.0)
     }
 
     pub fn origin_px(&self) -> (i32, i32) {
-        self.state().origin_px.get()
+        self.try_state()
+            .map(|s| s.origin_px.get())
+            .unwrap_or((0, 0))
     }
 
     pub fn size_px(&self) -> (u32, u32) {
-        self.state().size_px.get()
+        self.try_state().map(|s| s.size_px.get()).unwrap_or((0, 0))
     }
 
     /// Applies a tight rectangular click-through window region in physical client pixels.
     /// Redundant calls with an unchanged `(left, top, right, bottom)` rect are skipped.
     pub fn apply_region(&self, rect_px: (i32, i32, i32, i32)) {
-        let state = self.state();
+        let Some(state) = self.try_state() else {
+            return;
+        };
         if state.last_region_px.get() == Some(rect_px) {
             return;
         }
@@ -301,7 +322,9 @@ impl OverlayWindow {
             }
             return;
         }
-        state.last_region_px.set(Some(rect_px));
+        if let Some(state) = self.try_state() {
+            state.last_region_px.set(Some(rect_px));
+        }
     }
 
     /// Applies the outer pixel bounds of a `NotchOutline` at the window's current DPI scale.
@@ -311,6 +334,9 @@ impl OverlayWindow {
 
     /// Shows the overlay without stealing focus (`SW_SHOWNOACTIVATE`) or hides it (`SW_HIDE`).
     pub fn set_visible(&self, visible: bool) {
+        if self.hwnd.0.is_null() || !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return;
+        }
         let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         unsafe {
             let _ = ShowWindow(self.hwnd, cmd);
@@ -320,7 +346,9 @@ impl OverlayWindow {
     /// Registers or unregisters background mouse Raw Input (`RIDEV_INPUTSINK`) for outside-click
     /// detection. Redundant calls matching the current registration state are skipped.
     pub fn set_raw_input_enabled(&self, enabled: bool) {
-        let state = self.state();
+        let Some(state) = self.try_state() else {
+            return;
+        };
         if state.raw_input_enabled.get() == enabled {
             return;
         }
@@ -342,7 +370,9 @@ impl OverlayWindow {
 
         match unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) } {
             Ok(()) => {
-                state.raw_input_enabled.set(enabled);
+                if let Some(state) = self.try_state() {
+                    state.raw_input_enabled.set(enabled);
+                }
             }
             Err(err) => {
                 tracing::warn!(enabled, ?err, "RegisterRawInputDevices failed");
@@ -353,66 +383,74 @@ impl OverlayWindow {
     /// Starts the 16ms animation frame timer when `active` is `true`, or stops it when `false`.
     /// Redundant calls matching the current timer state are skipped.
     pub fn set_frame_timer(&self, active: bool) {
-        let state = self.state();
+        let Some(state) = self.try_state() else {
+            return;
+        };
         if state.timer_active.get() == active {
             return;
         }
         if active {
             let id = unsafe { SetTimer(Some(self.hwnd), FRAME_TIMER_ID, FRAME_INTERVAL_MS, None) };
             if id != 0 {
-                state.timer_active.set(true);
+                if let Some(state) = self.try_state() {
+                    state.timer_active.set(true);
+                }
             }
         } else {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), FRAME_TIMER_ID);
             }
-            state.timer_active.set(false);
+            if let Some(state) = self.try_state() {
+                state.timer_active.set(false);
+            }
         }
     }
 
     /// Posts `WM_APP_WAKE` to wake the thread's `GetMessageW` loop after cross-thread updates.
     pub fn post_wake(&self) {
+        if self.hwnd.0.is_null() || !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return;
+        }
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
         }
     }
 
-    fn state(&self) -> &WindowState {
+    fn try_state(&self) -> Option<&WindowState> {
+        if self.hwnd.0.is_null() || !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return None;
+        }
         let ptr = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *const WindowState;
-        debug_assert!(
-            !ptr.is_null(),
-            "OverlayWindow GWLP_USERDATA must be initialized"
-        );
-        unsafe { &*ptr }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*ptr })
+        }
     }
 }
 
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
-        if self.hwnd.0.is_null() {
+        let Some((raw_active, timer_active)) = self
+            .try_state()
+            .map(|state| (state.raw_input_enabled.get(), state.timer_active.get()))
+        else {
             return;
-        }
-        let ptr = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } as *const WindowState;
-        if !ptr.is_null() {
-            let (raw_active, timer_active) = {
-                let state = unsafe { &*ptr };
-                (state.raw_input_enabled.get(), state.timer_active.get())
+        };
+        if raw_active {
+            let device = RAWINPUTDEVICE {
+                usUsagePage: HID_USAGE_PAGE_GENERIC,
+                usUsage: HID_USAGE_GENERIC_MOUSE,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
             };
-            if raw_active {
-                let device = RAWINPUTDEVICE {
-                    usUsagePage: HID_USAGE_PAGE_GENERIC,
-                    usUsage: HID_USAGE_GENERIC_MOUSE,
-                    dwFlags: RIDEV_REMOVE,
-                    hwndTarget: HWND::default(),
-                };
-                unsafe {
-                    let _ = RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32);
-                }
+            unsafe {
+                let _ = RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32);
             }
-            if timer_active {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), FRAME_TIMER_ID);
-                }
+        }
+        if timer_active {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), FRAME_TIMER_ID);
             }
         }
         // `DestroyWindow` synchronously dispatches `WM_NCDESTROY`, freeing `Box<WindowState>`.
@@ -536,19 +574,54 @@ fn handle_raw_input(state: &WindowState, lparam: LPARAM) {
     }
 }
 
-fn handle_display_change(hwnd: HWND, state: &WindowState) {
-    let mon = query_primary_monitor();
-    let (x, y, w, h) = compute_overlay_window_rect(mon, state.max_w_dip, state.max_h_dip);
-    let dpi_scale = mon.dpi_scale();
-
-    state.origin_px.set((x, y));
-    state.size_px.set((w.max(0) as u32, h.max(0) as u32));
-    state.dpi_scale.set(dpi_scale);
-
-    unsafe {
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+fn handle_display_change(hwnd: HWND) {
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+    if state_ptr.is_null() {
+        return;
     }
-    let _ = state.tx.send(AppEvent::DisplayChanged { dpi_scale });
+
+    // Copy/clone everything needed and release `&WindowState` before calling `SetWindowPos`,
+    // which may synchronously dispatch nested window messages back into `wnd_proc`.
+    let (x, y, w, h, geometry_changed, new_dpi_scale, tx) = {
+        let state = unsafe { &*state_ptr };
+        if state.in_display_change.get() {
+            return;
+        }
+        let mon = query_primary_monitor();
+        let (x, y, w, h) = compute_overlay_window_rect(mon, state.max_w_dip, state.max_h_dip);
+        let new_origin = (x, y);
+        let new_size = (w.max(0) as u32, h.max(0) as u32);
+        let new_dpi_scale = mon.dpi_scale();
+        let geometry_changed =
+            state.origin_px.get() != new_origin || state.size_px.get() != new_size;
+        let dpi_changed = (state.dpi_scale.get() - new_dpi_scale).abs() > f32::EPSILON;
+        if !geometry_changed && !dpi_changed {
+            return;
+        }
+        state.in_display_change.set(true);
+        state.origin_px.set(new_origin);
+        state.size_px.set(new_size);
+        state.dpi_scale.set(new_dpi_scale);
+        (
+            x,
+            y,
+            w,
+            h,
+            geometry_changed,
+            new_dpi_scale,
+            state.tx.clone(),
+        )
+    };
+
+    let _reset_guard = ResetDisplayChangeGuard { hwnd };
+    if geometry_changed {
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    let _ = tx.send(AppEvent::DisplayChanged {
+        dpi_scale: new_dpi_scale,
+    });
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -578,6 +651,11 @@ unsafe extern "system" fn wnd_proc(
         return LRESULT(0);
     }
 
+    if msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE {
+        handle_display_change(hwnd);
+        return LRESULT(0);
+    }
+
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
     if state_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -585,6 +663,11 @@ unsafe extern "system" fn wnd_proc(
     let state = &*state_ptr;
 
     match msg {
+        WM_CLOSE => {
+            // Keep `OverlayWindow::drop` as the sole owner of `DestroyWindow`.
+            let _ = state.tx.send(AppEvent::TrayCommand(TrayCommand::Exit));
+            LRESULT(0)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             if !state.tracking_mouse.get() {
@@ -631,10 +714,6 @@ unsafe extern "system" fn wnd_proc(
             let _ = state.tx.send(AppEvent::Tick);
             LRESULT(0)
         }
-        WM_DPICHANGED | WM_DISPLAYCHANGE => {
-            handle_display_change(hwnd, state);
-            LRESULT(0)
-        }
         WM_APP_TRAY => {
             let _ = state.tx.send(AppEvent::TrayMessage(lparam.0 as usize));
             LRESULT(0)
@@ -648,6 +727,7 @@ unsafe extern "system" fn wnd_proc(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
     #[test]
     fn overlay_rect_centers_on_primary_monitor_at_top_edge_across_dpi() {
@@ -771,5 +851,54 @@ mod tests {
         win.set_raw_input_enabled(false);
         win.set_visible(false);
         win.post_wake();
+    }
+
+    #[test]
+    fn wm_close_preserves_window_and_emits_exit_command() {
+        let (tx, rx) = mpsc::channel();
+        let win = OverlayWindow::create(tx, 560.0, 240.0).expect("overlay window creates");
+        let initial_size = win.size_px();
+        let result = unsafe { SendMessageW(win.hwnd(), WM_CLOSE, None, None) };
+        assert_eq!(result, LRESULT(0));
+        assert!(unsafe { IsWindow(Some(win.hwnd())) }.as_bool());
+        assert!(win.dpi_scale() > 0.0);
+        assert_eq!(win.size_px(), initial_size);
+        win.apply_region((0, 0, 100, 30));
+        assert_eq!(
+            rx.try_recv().expect("WM_CLOSE emits exit command"),
+            AppEvent::TrayCommand(TrayCommand::Exit)
+        );
+    }
+
+    #[test]
+    fn wm_mouseactivate_returns_noactivate_and_wm_app_tray_forwards_event() {
+        let (tx, rx) = mpsc::channel();
+        let win = OverlayWindow::create(tx, 560.0, 240.0).expect("overlay window creates");
+        let activate = unsafe { SendMessageW(win.hwnd(), WM_MOUSEACTIVATE, None, None) };
+        assert_eq!(activate, LRESULT(MA_NOACTIVATE as isize));
+
+        let tray_msg = 0x0205usize; // WM_RBUTTONUP
+        let res = unsafe {
+            SendMessageW(
+                win.hwnd(),
+                WM_APP_TRAY,
+                Some(WPARAM(1)),
+                Some(LPARAM(tray_msg as isize)),
+            )
+        };
+        assert_eq!(res, LRESULT(0));
+        assert_eq!(
+            rx.try_recv().expect("WM_APP_TRAY forwards TrayMessage"),
+            AppEvent::TrayMessage(tray_msg)
+        );
+    }
+
+    #[test]
+    fn display_change_with_unchanged_monitor_skips_redundant_event() {
+        let (tx, rx) = mpsc::channel();
+        let win = OverlayWindow::create(tx, 560.0, 240.0).expect("overlay window creates");
+        let res = unsafe { SendMessageW(win.hwnd(), WM_DISPLAYCHANGE, None, None) };
+        assert_eq!(res, LRESULT(0));
+        assert!(rx.try_recv().is_err());
     }
 }
