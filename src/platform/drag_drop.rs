@@ -207,6 +207,14 @@ pub fn unpack_hdrop_bytes(bytes: &[u8]) -> Vec<PathBuf> {
     paths
 }
 
+fn resolved_drop_effect(accepted: bool, allowed: DROPEFFECT) -> DROPEFFECT {
+    if accepted && (allowed.0 & DROPEFFECT_COPY.0) != 0 {
+        DROPEFFECT_COPY
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
 #[implement(IDropTarget)]
 struct NotchDropTarget {
     hwnd: HWND,
@@ -222,21 +230,24 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         _pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let accepted = pdataobj
+        let allowed = if pdweffect.is_null() {
+            DROPEFFECT_NONE
+        } else {
+            unsafe { *pdweffect }
+        };
+        let has_hdrop = pdataobj
             .as_ref()
             .is_some_and(|obj| unsafe { obj.QueryGetData(&hdrop_formatetc()) }.is_ok());
+        let effect = resolved_drop_effect(has_hdrop, allowed);
+        let accepted = effect == DROPEFFECT_COPY;
         self.accepted.set(accepted);
 
         if accepted {
             emit_and_wake(&self.tx, self.hwnd, AppEvent::DragEnter);
-            if !pdweffect.is_null() {
-                unsafe {
-                    *pdweffect = DROPEFFECT_COPY;
-                }
-            }
-        } else if !pdweffect.is_null() {
+        }
+        if !pdweffect.is_null() {
             unsafe {
-                *pdweffect = DROPEFFECT_NONE;
+                *pdweffect = effect;
             }
         }
         Ok(())
@@ -250,11 +261,7 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
     ) -> Result<()> {
         if !pdweffect.is_null() {
             unsafe {
-                *pdweffect = if self.accepted.get() {
-                    DROPEFFECT_COPY
-                } else {
-                    DROPEFFECT_NONE
-                };
+                *pdweffect = resolved_drop_effect(self.accepted.get(), *pdweffect);
             }
         }
         Ok(())
@@ -275,22 +282,29 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
         let was_accepted = self.accepted.replace(false);
-        if !pdweffect.is_null() {
-            unsafe {
-                *pdweffect = DROPEFFECT_NONE;
-            }
-        }
+        let allowed = if pdweffect.is_null() {
+            DROPEFFECT_NONE
+        } else {
+            unsafe { *pdweffect }
+        };
+        let mut out_effect = DROPEFFECT_NONE;
 
-        let paths = extract_hdrop_paths(pdataobj.as_ref());
-        if !paths.is_empty() {
-            emit_and_wake(&self.tx, self.hwnd, AppEvent::FilesDropped(paths));
-            if !pdweffect.is_null() {
-                unsafe {
-                    *pdweffect = DROPEFFECT_COPY;
-                }
+        if resolved_drop_effect(true, allowed) == DROPEFFECT_COPY {
+            let paths = extract_hdrop_paths(pdataobj.as_ref());
+            if !paths.is_empty() {
+                emit_and_wake(&self.tx, self.hwnd, AppEvent::FilesDropped(paths));
+                out_effect = DROPEFFECT_COPY;
+            } else if was_accepted {
+                emit_and_wake(&self.tx, self.hwnd, AppEvent::DragLeave);
             }
         } else if was_accepted {
             emit_and_wake(&self.tx, self.hwnd, AppEvent::DragLeave);
+        }
+
+        if !pdweffect.is_null() {
+            unsafe {
+                *pdweffect = out_effect;
+            }
         }
         Ok(())
     }
@@ -379,13 +393,11 @@ impl IDataObject_Impl for FileDataObject_Impl {
         pformatectin: *const FORMATETC,
         pformatetcout: *mut FORMATETC,
     ) -> HRESULT {
-        if pformatetcout.is_null() {
+        if pformatectin.is_null() || pformatetcout.is_null() {
             return E_INVALIDARG;
         }
         unsafe {
-            if !pformatectin.is_null() {
-                *pformatetcout = *pformatectin;
-            }
+            *pformatetcout = *pformatectin;
             (*pformatetcout).ptd = std::ptr::null_mut();
         }
         DATA_S_SAMEFORMATETC
@@ -599,7 +611,7 @@ mod tests {
         }
         .into();
 
-        let mut effect = DROPEFFECT_NONE;
+        let mut effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0);
         let pt = POINTL { x: 0, y: 0 };
         unsafe {
             target
@@ -609,7 +621,7 @@ mod tests {
         assert_eq!(effect, DROPEFFECT_COPY);
         assert_eq!(rx.try_recv().unwrap(), AppEvent::DragEnter);
 
-        effect = DROPEFFECT_NONE;
+        effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0);
         unsafe {
             target.DragOver(MK_LBUTTON, pt, &mut effect).unwrap();
         }
@@ -620,10 +632,12 @@ mod tests {
         }
         assert_eq!(rx.try_recv().unwrap(), AppEvent::DragLeave);
 
+        effect = DROPEFFECT_COPY;
         unsafe {
             target
                 .DragEnter(&data_object, MK_LBUTTON, pt, &mut effect)
                 .unwrap();
+            effect = DROPEFFECT_COPY;
             target
                 .Drop(&data_object, MODIFIERKEYS_FLAGS(0), pt, &mut effect)
                 .unwrap();
@@ -631,5 +645,86 @@ mod tests {
         assert_eq!(effect, DROPEFFECT_COPY);
         assert_eq!(rx.try_recv().unwrap(), AppEvent::DragEnter);
         assert_eq!(rx.try_recv().unwrap(), AppEvent::FilesDropped(paths));
+    }
+
+    #[test]
+    fn drop_target_respects_incoming_allowed_effect_mask() {
+        const DROPEFFECT_MOVE_FLAG: DROPEFFECT = DROPEFFECT(2);
+        let (tx, rx) = mpsc::channel();
+        let target: IDropTarget = NotchDropTarget {
+            hwnd: HWND::default(),
+            tx,
+            accepted: Cell::new(false),
+        }
+        .into();
+
+        let paths = vec![PathBuf::from(r"C:\Temp\move_only.txt")];
+        let data_object: IDataObject = FileDataObject {
+            hdrop_bytes: pack_hdrop_bytes(&paths),
+        }
+        .into();
+
+        let pt = POINTL { x: 0, y: 0 };
+        let mut effect = DROPEFFECT_MOVE_FLAG;
+        unsafe {
+            target
+                .DragEnter(&data_object, MK_LBUTTON, pt, &mut effect)
+                .unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert!(rx.try_recv().is_err());
+
+        effect = DROPEFFECT_LINK;
+        unsafe {
+            target
+                .DragEnter(&data_object, MK_LBUTTON, pt, &mut effect)
+                .unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert!(rx.try_recv().is_err());
+
+        // Accepted DragEnter followed by disallowed DragOver and Drop must emit DragLeave.
+        effect = DROPEFFECT_COPY;
+        unsafe {
+            target
+                .DragEnter(&data_object, MK_LBUTTON, pt, &mut effect)
+                .unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_COPY);
+        assert_eq!(rx.try_recv().unwrap(), AppEvent::DragEnter);
+
+        effect = DROPEFFECT_MOVE_FLAG;
+        unsafe {
+            target.DragOver(MK_LBUTTON, pt, &mut effect).unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+
+        effect = DROPEFFECT_MOVE_FLAG;
+        unsafe {
+            target
+                .Drop(&data_object, MODIFIERKEYS_FLAGS(0), pt, &mut effect)
+                .unwrap();
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert_eq!(rx.try_recv().unwrap(), AppEvent::DragLeave);
+    }
+
+    #[test]
+    fn get_canonical_format_etc_rejects_null_pointers() {
+        let data_object: IDataObject = FileDataObject {
+            hdrop_bytes: pack_hdrop_bytes(&[]),
+        }
+        .into();
+        let fmt = hdrop_formatetc();
+        let mut out = FORMATETC::default();
+
+        assert_eq!(
+            unsafe { data_object.GetCanonicalFormatEtc(std::ptr::null(), &mut out) },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { data_object.GetCanonicalFormatEtc(&fmt, std::ptr::null_mut()) },
+            E_INVALIDARG
+        );
     }
 }

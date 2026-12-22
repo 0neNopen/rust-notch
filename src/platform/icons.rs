@@ -2,7 +2,9 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use windows::core::PCWSTR;
@@ -284,10 +286,10 @@ fn extract_via_shgetfileinfo(wide_path: &[u16]) -> Option<(u32, u32, Vec<u8>)> {
     let _select_guard = SelectObjectGuard { hdc, prev };
 
     let byte_len = (ICON_SIZE_PX as usize) * (ICON_SIZE_PX as usize) * 4;
-    let dib_bytes = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
-    dib_bytes.fill(0);
-
+    // Write and read the DIB backing memory in separate scopes without holding an
+    // active `&mut [u8]` across `DrawIconEx`, which mutates the memory via `hdc`.
     unsafe {
+        std::ptr::write_bytes(bits_ptr.cast::<u8>(), 0, byte_len);
         DrawIconEx(
             hdc,
             0,
@@ -303,15 +305,18 @@ fn extract_via_shgetfileinfo(wide_path: &[u16]) -> Option<(u32, u32, Vec<u8>)> {
         let _ = GdiFlush();
     }
 
-    let mut bgra = dib_bytes.to_vec();
+    let mut bgra = {
+        let pixels = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+        pixels.to_vec()
+    };
     let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
     if has_alpha {
         normalize_to_premultiplied_bgra(&mut bgra, false);
     } else {
         // Legacy masked icon (no alpha channel): draw AND mask onto white so
         // opaque pixels become 0x000000 and transparent pixels remain 0xFFFFFF.
-        dib_bytes.fill(0xFF);
         unsafe {
+            std::ptr::write_bytes(bits_ptr.cast::<u8>(), 0xFF, byte_len);
             DrawIconEx(
                 hdc,
                 0,
@@ -326,7 +331,8 @@ fn extract_via_shgetfileinfo(wide_path: &[u16]) -> Option<(u32, u32, Vec<u8>)> {
             .ok()?;
             let _ = GdiFlush();
         }
-        for (px, mask) in bgra.chunks_exact_mut(4).zip(dib_bytes.chunks_exact(4)) {
+        let mask_bytes = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+        for (px, mask) in bgra.chunks_exact_mut(4).zip(mask_bytes.chunks_exact(4)) {
             if mask[0] == 0 && mask[1] == 0 && mask[2] == 0 {
                 px[3] = 255;
             } else {
@@ -343,18 +349,62 @@ fn extract_icon_bgra(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     extract_via_shell_item_image_factory(&wide).or_else(|| extract_via_shgetfileinfo(&wide))
 }
 
+fn run_worker_loop<F>(
+    rx_req: Receiver<Vec<PathBuf>>,
+    stop: Arc<AtomicBool>,
+    hwnd: HWND,
+    tx: Sender<AppEvent>,
+    mut load_icon: F,
+) where
+    F: FnMut(&Path) -> Option<(u32, u32, Vec<u8>)>,
+{
+    while let Ok(paths) = rx_req.recv() {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        for path in paths {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let Some((width, height, bgra)) = load_icon(&path) else {
+                continue;
+            };
+            if tx
+                .send(AppEvent::IconLoaded {
+                    path,
+                    width,
+                    height,
+                    bgra,
+                })
+                .is_err()
+            {
+                return;
+            }
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
 /// Background STA COM worker that lazily extracts 48×48 premultiplied BGRA
 /// thumbnails/icons and posts `AppEvent::IconLoaded` + `WM_APP_WAKE` to the UI.
 pub struct IconWorker {
     tx_req: Option<Sender<Vec<PathBuf>>>,
+    stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl IconWorker {
     /// Spawns the background icon-loader thread and returns its handle.
-    /// Dropping the returned `IconWorker` closes the request channel and joins the thread.
+    /// Dropping the returned `IconWorker` signals stop, closes the request channel,
+    /// and joins the thread without draining remaining queued batches.
     pub fn spawn(hwnd: HWND, tx: Sender<AppEvent>) -> Self {
         let (tx_req, rx_req) = mpsc::channel::<Vec<PathBuf>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
         let hwnd_raw = hwnd.0 as isize;
 
         let spawned = thread::Builder::new()
@@ -362,41 +412,20 @@ impl IconWorker {
             .spawn(move || {
                 let _com = ComApartmentGuard::init_sta();
                 let hwnd = HWND(hwnd_raw as *mut c_void);
-
-                while let Ok(paths) = rx_req.recv() {
-                    for path in paths {
-                        let Some((width, height, bgra)) = extract_icon_bgra(&path) else {
-                            continue;
-                        };
-                        if tx
-                            .send(AppEvent::IconLoaded {
-                                path,
-                                width,
-                                height,
-                                bgra,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if !hwnd.0.is_null() {
-                            unsafe {
-                                let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
-                            }
-                        }
-                    }
-                }
+                run_worker_loop(rx_req, worker_stop, hwnd, tx, extract_icon_bgra);
             });
 
         match spawned {
             Ok(handle) => Self {
                 tx_req: Some(tx_req),
+                stop,
                 handle: Some(handle),
             },
             Err(err) => {
                 tracing::warn!(?err, "failed to spawn icon-loader thread");
                 Self {
                     tx_req: None,
+                    stop,
                     handle: None,
                 }
             }
@@ -416,6 +445,7 @@ impl IconWorker {
 
 impl Drop for IconWorker {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         drop(self.tx_req.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -506,5 +536,28 @@ mod tests {
         assert!(bgra
             .chunks_exact(4)
             .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));
+    }
+
+    #[test]
+    fn worker_loop_stops_promptly_when_stop_flag_is_set() {
+        let (tx_req, rx_req) = mpsc::channel();
+        let (tx_evt, _rx_evt) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let loop_stop = Arc::clone(&stop);
+
+        tx_req
+            .send(vec![PathBuf::from("first"), PathBuf::from("second")])
+            .unwrap();
+        tx_req.send(vec![PathBuf::from("queued_batch_2")]).unwrap();
+        drop(tx_req);
+
+        let mut visited = Vec::new();
+        run_worker_loop(rx_req, loop_stop, HWND::default(), tx_evt, |path| {
+            visited.push(path.to_path_buf());
+            stop.store(true, Ordering::Release);
+            None
+        });
+
+        assert_eq!(visited, vec![PathBuf::from("first")]);
     }
 }
