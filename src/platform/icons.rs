@@ -106,7 +106,7 @@ impl Drop for SelectObjectGuard {
 pub(crate) fn normalize_to_premultiplied_bgra(bgra: &mut [u8], straight_alpha: bool) {
     let mut has_any_alpha = false;
     let mut has_any_rgb = false;
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         if px[3] != 0 {
             has_any_alpha = true;
         }
@@ -120,7 +120,7 @@ pub(crate) fn normalize_to_premultiplied_bgra(bgra: &mut [u8], straight_alpha: b
 
     if !has_any_alpha {
         if has_any_rgb {
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
@@ -128,14 +128,14 @@ pub(crate) fn normalize_to_premultiplied_bgra(bgra: &mut [u8], straight_alpha: b
     }
 
     if straight_alpha {
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             let a = px[3] as u16;
             px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
             px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
             px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
         }
     } else {
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             let a = px[3];
             px[0] = px[0].min(a);
             px[1] = px[1].min(a);
@@ -309,7 +309,7 @@ fn extract_via_shgetfileinfo(wide_path: &[u16]) -> Option<(u32, u32, Vec<u8>)> {
         let pixels = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
         pixels.to_vec()
     };
-    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
     if has_alpha {
         normalize_to_premultiplied_bgra(&mut bgra, false);
     } else {
@@ -332,7 +332,12 @@ fn extract_via_shgetfileinfo(wide_path: &[u16]) -> Option<(u32, u32, Vec<u8>)> {
             let _ = GdiFlush();
         }
         let mask_bytes = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
-        for (px, mask) in bgra.chunks_exact_mut(4).zip(mask_bytes.chunks_exact(4)) {
+        for (px, mask) in bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask_bytes.as_chunks::<4>().0.iter())
+        {
             if mask[0] == 0 && mask[1] == 0 && mask[2] == 0 {
                 px[3] = 255;
             } else {
@@ -511,9 +516,11 @@ mod tests {
                 assert!(width > 0 && width <= MAX_ICON_DIM_PX as u32);
                 assert!(height > 0 && height <= MAX_ICON_DIM_PX as u32);
                 assert_eq!(bgra.len(), (width as usize) * (height as usize) * 4);
-                assert!(bgra.chunks_exact(4).any(|px| px[3] > 0));
+                assert!(bgra.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
                 assert!(bgra
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));
             }
             other => panic!("unexpected event: {other:?}"),
@@ -532,9 +539,11 @@ mod tests {
             extract_via_shgetfileinfo(&wide).expect("SHGetFileInfoW fallback should succeed");
         assert_eq!((width, height), (48, 48));
         assert_eq!(bgra.len(), 48 * 48 * 4);
-        assert!(bgra.chunks_exact(4).any(|px| px[3] > 0));
+        assert!(bgra.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         assert!(bgra
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));
     }
 

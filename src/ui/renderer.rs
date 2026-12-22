@@ -822,9 +822,7 @@ impl Renderer {
         };
 
         let end_result = unsafe { ctx.EndDraw(None, None) };
-        if let Err(err) = draw_result {
-            return Err(err);
-        }
+        draw_result?;
         end_result?;
 
         unsafe {
@@ -1209,7 +1207,7 @@ fn draw_notch_contents(
 
     // Pass 2: Body items clipped strictly against `layout.body_clip`.
     let has_body_clip = layout.body_clip.w > 0.0 && layout.body_clip.h > 0.0;
-    let body_res = if has_body_clip {
+    if has_body_clip {
         unsafe {
             ctx.PushAxisAlignedClip(&rect_to_d2d(layout.body_clip), D2D1_ANTIALIAS_MODE_ALIASED);
         }
@@ -1276,9 +1274,7 @@ fn draw_notch_contents(
         res
     } else {
         Ok(())
-    };
-
-    body_res
+    }
 }
 
 fn is_body_role(role: LayoutRole) -> bool {
@@ -2728,7 +2724,9 @@ mod tests {
     use crate::platform::window::OverlayWindow;
     use crate::shelf_store::ShelfStore;
     use crate::ui::layout::compute_layout;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Mutex};
+
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn icon_cache_evicts_oldest_when_over_capacity() {
@@ -2839,6 +2837,7 @@ mod tests {
 
     #[test]
     fn renderer_smoke_renders_all_phases_and_tabs_and_handles_resize() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, _rx) = mpsc::channel();
         let win = OverlayWindow::create(tx, Theme::MAX_CANVAS_W, Theme::MAX_CANVAS_H)
             .expect("create overlay window");
@@ -2985,6 +2984,7 @@ mod tests {
 
     #[test]
     fn renderer_uses_grayscale_text_aa_and_recovers_missing_target_on_resize_and_render() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, _rx) = mpsc::channel();
         let win = OverlayWindow::create(tx, Theme::MAX_CANVAS_W, Theme::MAX_CANVAS_H)
             .expect("create overlay window");

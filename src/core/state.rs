@@ -213,6 +213,13 @@ impl NotchState {
             AppEvent::SelectTab(tab) => {
                 self.active_tab = tab;
             }
+            AppEvent::ClickExpand => {
+                if self.phase == NotchPhase::Compact {
+                    self.pending_hover_since = None;
+                    self.pending_collapse_since = None;
+                    self.phase = NotchPhase::Expanded;
+                }
+            }
             AppEvent::ToggleSelectMode => {
                 self.is_selecting = !self.is_selecting;
                 if !self.is_selecting {
@@ -692,5 +699,26 @@ mod tests {
         assert_eq!(state.phase(), NotchPhase::Compact);
         assert_eq!(state.expand_progress(), 0.0);
         assert!(!state.needs_animation_tick());
+    }
+
+    #[test]
+    fn click_expand_expands_compact_notch_immediately_without_hover_delay() {
+        let mut state = NotchState::new_with_unloaded_shelf_item(AppConfig::default());
+        assert_eq!(state.phase(), NotchPhase::Compact);
+
+        let actions = state.handle_event(AppEvent::ClickExpand, 0);
+        assert_eq!(state.phase(), NotchPhase::Expanded);
+        assert!(state.raw_input_should_be_active());
+        assert!(actions.contains(&UiAction::ToggleRawInput(true)));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, UiAction::LoadShelfIcons(p) if !p.is_empty())));
+
+        // Clicking expand while Hidden must not override fullscreen or tray hide.
+        state.handle_event(AppEvent::FullscreenChanged(true), 10);
+        assert_eq!(state.phase(), NotchPhase::Hidden);
+        let hidden_actions = state.handle_event(AppEvent::ClickExpand, 20);
+        assert_eq!(state.phase(), NotchPhase::Hidden);
+        assert!(hidden_actions.is_empty());
     }
 }

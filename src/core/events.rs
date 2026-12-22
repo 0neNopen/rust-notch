@@ -55,6 +55,7 @@ pub enum AppEvent {
     TrayMessage(usize),
     TrayCommand(TrayCommand),
     SelectTab(ActiveTab),
+    ClickExpand,
     ToggleSelectMode,
     ClearShelf,
     RemoveShelfItem(usize),

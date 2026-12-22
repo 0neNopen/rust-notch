@@ -388,7 +388,7 @@ mod tests {
 
         let (mut store, warn) = ShelfStore::load_and_prune(&shelf_path);
         assert!(warn.is_none());
-        store.add_paths(&[f1.clone()]);
+        store.add_paths(std::slice::from_ref(&f1));
         store.save_atomic().unwrap();
 
         assert!(shelf_path.exists());

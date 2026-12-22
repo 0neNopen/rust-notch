@@ -192,7 +192,7 @@ pub fn unpack_hdrop_bytes(bytes: &[u8]) -> Vec<PathBuf> {
 
     let mut paths = Vec::new();
     let mut current = Vec::new();
-    for chunk in bytes[start..].chunks_exact(2) {
+    for chunk in bytes[start..].as_chunks::<2>().0 {
         let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
         if unit == 0 {
             if current.is_empty() {
