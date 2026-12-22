@@ -6,7 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY,
@@ -18,8 +19,8 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, GWL_STYLE, WS_CAPTION,
 };
 
 use crate::core::events::AppEvent;
@@ -86,6 +87,41 @@ pub fn is_window_fullscreen_candidate(
     }
     let (wl, wt, wr, wb) = win_rect;
     wl <= pl && wt <= pt && wr >= pr && wb >= pb
+}
+
+/// Returns whether a foreground window is a maximized desktop window with title-bar chrome
+/// (`IsZoomed` + `WS_CAPTION`), which must not trigger fullscreen hide under taskbar auto-hide.
+pub fn is_decorated_maximized_window(is_zoomed: bool, style: u32) -> bool {
+    is_zoomed && (style & WS_CAPTION.0) == WS_CAPTION.0
+}
+
+/// Combines foreground geometry, window chrome, and `QUNS_RUNNING_D3D_FULL_SCREEN` state so
+/// ordinary maximized or non-fullscreen captioned windows never hide the primary notch.
+pub fn should_hide_for_fullscreen_state(
+    rect_covers: bool,
+    is_decorated_maximized: bool,
+    style: u32,
+    quns_d3d_fullscreen: bool,
+) -> bool {
+    if is_decorated_maximized {
+        return false;
+    }
+    if rect_covers {
+        return true;
+    }
+    let is_borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
+    quns_d3d_fullscreen && is_borderless
+}
+
+/// Parses Win32 `SYSTEM_POWER_STATUS` battery fields while guarding `BatteryFlag == 255` (unknown)
+/// and bit `128` (no system battery).
+pub fn parse_battery_status(life_percent: u8, ac_line: u8, battery_flag: u8) -> (Option<u8>, bool) {
+    if life_percent == 255 || (battery_flag != 255 && (battery_flag & 128) != 0) {
+        return (None, false);
+    }
+    let percent = Some(life_percent.min(100));
+    let is_charging = ac_line == 1 || (battery_flag != 255 && (battery_flag & 8) != 0);
+    (percent, is_charging)
 }
 
 /// Formats Win32 `SYSTEMTIME` calendar/clock fields as `("HH:MM", "Wed, 23 Dec")`.
@@ -164,13 +200,10 @@ fn sample_clock_and_battery(stats: &mut StatsState) {
 
     let mut sps = SYSTEM_POWER_STATUS::default();
     if unsafe { GetSystemPowerStatus(&mut sps) }.is_ok() {
-        stats.battery_percent = if sps.BatteryLifePercent == 255 {
-            None
-        } else {
-            Some(sps.BatteryLifePercent.min(100))
-        };
-        stats.is_charging = stats.battery_percent.is_some()
-            && (sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0);
+        let (battery_percent, is_charging) =
+            parse_battery_status(sps.BatteryLifePercent, sps.ACLineStatus, sps.BatteryFlag);
+        stats.battery_percent = battery_percent;
+        stats.is_charging = is_charging;
     } else {
         stats.battery_percent = None;
         stats.is_charging = false;
@@ -218,8 +251,24 @@ fn detect_primary_fullscreen(own_hwnd: HWND) -> bool {
         return false;
     }
 
-    let mut win_rect = windows::Win32::Foundation::RECT::default();
-    if unsafe { GetWindowRect(fg, &mut win_rect) }.is_err() {
+    let style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
+    let is_zoomed = unsafe { IsZoomed(fg) }.as_bool();
+    let is_decorated_maximized = is_decorated_maximized_window(is_zoomed, style);
+    if is_decorated_maximized {
+        return false;
+    }
+
+    let mut win_rect = RECT::default();
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut win_rect as *mut RECT).cast::<c_void>(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if !dwm_ok && unsafe { GetWindowRect(fg, &mut win_rect) }.is_err() {
         return false;
     }
 
@@ -234,9 +283,17 @@ fn detect_primary_fullscreen(own_hwnd: HWND) -> bool {
         return true;
     }
 
-    matches!(
-        unsafe { SHQueryUserNotificationState() },
-        Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
+    let is_borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
+    let quns_d3d_fullscreen = is_borderless
+        && matches!(
+            unsafe { SHQueryUserNotificationState() },
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
+        );
+    should_hide_for_fullscreen_state(
+        rect_covers,
+        is_decorated_maximized,
+        style,
+        quns_d3d_fullscreen,
     )
 }
 
@@ -500,6 +557,65 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn decorated_maximized_window_excludes_captioned_zoomed_windows() {
+        let captioned = WS_CAPTION.0 | 0x1000_0000;
+        let borderless_popup = 0x8000_0000 | 0x1000_0000;
+        assert!(is_decorated_maximized_window(true, captioned));
+        assert!(!is_decorated_maximized_window(false, captioned));
+        assert!(!is_decorated_maximized_window(true, borderless_popup));
+        // Partial caption bit (WS_BORDER without WS_DLGFRAME) is not full WS_CAPTION chrome.
+        assert!(!is_decorated_maximized_window(true, 0x0080_0000));
+    }
+
+    #[test]
+    fn fullscreen_quns_fallback_requires_borderless_or_covering_non_maximized_window() {
+        let captioned = WS_CAPTION.0;
+        let borderless = 0x8000_0000;
+        // Maximized captioned window under taskbar auto-hide never hides even if rect covers or QUNS fires.
+        assert!(!should_hide_for_fullscreen_state(
+            true, true, captioned, true
+        ));
+        assert!(!should_hide_for_fullscreen_state(
+            true, true, captioned, false
+        ));
+        // Small captioned foreground window ignores global QUNS_RUNNING_D3D_FULL_SCREEN.
+        assert!(!should_hide_for_fullscreen_state(
+            false, false, captioned, true
+        ));
+        // Borderless foreground window covering primary monitor always hides.
+        assert!(should_hide_for_fullscreen_state(
+            true, false, borderless, false
+        ));
+        // Unmaximized captioned window whose extended frame truly covers primary monitor still hides.
+        assert!(should_hide_for_fullscreen_state(
+            true, false, captioned, false
+        ));
+        // Borderless exclusive D3D fullscreen hides even if window rect differs from rcMonitor.
+        assert!(should_hide_for_fullscreen_state(
+            false, false, borderless, true
+        ));
+        assert!(!should_hide_for_fullscreen_state(
+            false, false, borderless, false
+        ));
+    }
+
+    #[test]
+    fn parse_battery_status_guards_unknown_255_and_no_battery_128() {
+        // Unknown BatteryFlag (255) must NOT trigger charging bit (8).
+        assert_eq!(parse_battery_status(80, 0, 255), (Some(80), false));
+        assert_eq!(parse_battery_status(80, 1, 255), (Some(80), true));
+        // Unknown percentage (255) returns (None, false) even with AC online and flag 255.
+        assert_eq!(parse_battery_status(255, 1, 255), (None, false));
+        // No system battery flag (128) returns (None, false).
+        assert_eq!(parse_battery_status(100, 1, 128), (None, false));
+        assert_eq!(parse_battery_status(50, 0, 128 | 8), (None, false));
+        // Normal discharging / charging / clamping.
+        assert_eq!(parse_battery_status(55, 0, 1), (Some(55), false));
+        assert_eq!(parse_battery_status(55, 0, 8), (Some(55), true));
+        assert_eq!(parse_battery_status(105, 1, 1), (Some(100), true));
     }
 
     #[test]
