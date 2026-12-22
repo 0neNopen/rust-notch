@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 
-use windows::core::{w, Interface, Result, BOOL, HRESULT, PCWSTR};
+use windows::core::{w, IUnknown, Interface, Result, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -1349,12 +1349,7 @@ fn draw_item(
             )?;
         }
         LayoutRole::CompactStatusRight => {
-            let color = if item.detail == "charging" {
-                Theme::ACCENT_GREEN
-            } else {
-                Theme::TEXT_SECONDARY
-            };
-            draw_text(
+            draw_status_text(
                 dwrite,
                 ctx,
                 brush,
@@ -1362,8 +1357,7 @@ fn draw_item(
                 &item.label,
                 item.rect,
                 &formats.compact_right,
-                color,
-                true,
+                item.detail == "charging",
             )?;
         }
         LayoutRole::HeaderTab { active, .. } => {
@@ -1439,12 +1433,7 @@ fn draw_item(
             )?;
         }
         LayoutRole::HeaderStatus => {
-            let color = if item.detail == "charging" {
-                Theme::ACCENT_GREEN
-            } else {
-                Theme::TEXT_SECONDARY
-            };
-            draw_text(
+            draw_status_text(
                 dwrite,
                 ctx,
                 brush,
@@ -1452,8 +1441,7 @@ fn draw_item(
                 &item.label,
                 item.rect,
                 &formats.header_status,
-                color,
-                true,
+                item.detail == "charging",
             )?;
         }
         LayoutRole::ShelfDropZone {
@@ -2089,6 +2077,81 @@ fn draw_meter_card(
         }
     }
 
+    Ok(())
+}
+
+fn battery_range_utf16(text: &str) -> Option<(u32, u32)> {
+    if let Some(sep_byte) = text.rfind("  ") {
+        let batt_byte = sep_byte + 2;
+        if batt_byte < text.len() {
+            let start = text[..batt_byte].encode_utf16().count() as u32;
+            let len = text[batt_byte..].encode_utf16().count() as u32;
+            return Some((start, len));
+        }
+    } else if text.ends_with('%') && !text.is_empty() {
+        return Some((0, text.encode_utf16().count() as u32));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_status_text(
+    dwrite: &IDWriteFactory,
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    tabular: &IDWriteTypography,
+    text: &str,
+    rect: RectDip,
+    format: &IDWriteTextFormat,
+    is_charging: bool,
+) -> Result<()> {
+    if text.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let layout = unsafe { dwrite.CreateTextLayout(&wide, format, rect.w, rect.h)? };
+    unsafe {
+        layout.SetTypography(
+            tabular,
+            DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: wide.len() as u32,
+            },
+        )?;
+    }
+
+    let batt_color = if is_charging {
+        Theme::ACCENT_GREEN
+    } else {
+        Theme::TEXT_SECONDARY
+    };
+    let batt_brush = if let Some((start, len)) = battery_range_utf16(text) {
+        let b = unsafe { ctx.CreateSolidColorBrush(&to_d2d_color(batt_color), None)? };
+        let effect: IUnknown = b.cast()?;
+        unsafe {
+            layout.SetDrawingEffect(
+                Some(&effect),
+                DWRITE_TEXT_RANGE {
+                    startPosition: start,
+                    length: len,
+                },
+            )?;
+        }
+        Some(b)
+    } else {
+        None
+    };
+
+    unsafe {
+        brush.SetColor(&to_d2d_color(Theme::TEXT_PRIMARY));
+        ctx.DrawTextLayout(
+            pt!((rect.x, rect.y)),
+            &layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+    }
+    drop(batt_brush);
     Ok(())
 }
 
@@ -2824,6 +2887,15 @@ mod tests {
 
         let clamped = to_d2d_color_with_alpha(Theme::BG_OBSIDIAN, f32::NAN);
         assert!((clamped.a - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn battery_range_utf16_highlights_only_battery_segment() {
+        assert_eq!(battery_range_utf16("02:55  100%"), Some((7, 4)));
+        assert_eq!(battery_range_utf16("02:55"), None);
+        assert_eq!(battery_range_utf16("84%"), Some((0, 3)));
+        assert_eq!(battery_range_utf16("--:--"), None);
+        assert_eq!(battery_range_utf16(""), None);
     }
 
     #[test]

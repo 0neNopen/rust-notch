@@ -27,11 +27,13 @@ use rust_notch::ui::theme::Theme;
 
 use windows::core::Result;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostQuitMessage, TranslateMessage, MSG,
 };
 
 const DRAG_THRESHOLD_DIP: f32 = 6.0;
+const WORKING_SET_TRIM_COOLDOWN_MS: u64 = 30_000;
 const WM_LBUTTONUP_MSG: usize = 0x0202;
 const WM_LBUTTONDBLCLK_MSG: usize = 0x0203;
 const WM_RBUTTONUP_MSG: usize = 0x0205;
@@ -159,6 +161,22 @@ fn init_debug_logging(enabled: bool) {
     }
 }
 
+fn should_trim_working_set(last_trim_ms: Option<u64>, now_ms: u64, is_compact_idle: bool) -> bool {
+    if !is_compact_idle {
+        return false;
+    }
+    match last_trim_ms {
+        None => true,
+        Some(prev) => now_ms.saturating_sub(prev) >= WORKING_SET_TRIM_COOLDOWN_MS,
+    }
+}
+
+fn trim_idle_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 struct AppContext<'a> {
     config_path: &'a Path,
     start_instant: Instant,
@@ -175,6 +193,8 @@ struct AppContext<'a> {
     last_layout: LayoutSnapshot,
     hovered: Option<HitTarget>,
     pointer: PointerTracker,
+    last_trim_ms: Option<u64>,
+    needs_idle_trim: bool,
     dirty: bool,
     pending_show: bool,
     should_quit: bool,
@@ -183,6 +203,15 @@ struct AppContext<'a> {
 impl AppContext<'_> {
     fn now_ms(&self) -> u64 {
         self.start_instant.elapsed().as_millis() as u64
+    }
+
+    fn clear_hover(&mut self, mark_dirty: bool) {
+        if self.hovered.take().is_some() {
+            self.renderer.set_hovered(None);
+            if mark_dirty && self.state.phase() != NotchPhase::Hidden {
+                self.dirty = true;
+            }
+        }
     }
 
     fn drain_events(&mut self, rx: &Receiver<AppEvent>) {
@@ -197,13 +226,14 @@ impl AppContext<'_> {
     fn process_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::PointerMove { x_dip, y_dip } => {
+                if self.state.phase() == NotchPhase::Hidden {
+                    return;
+                }
                 let hit = hit_test(&self.last_layout, x_dip, y_dip);
                 if hit != self.hovered {
                     self.hovered = hit;
                     self.renderer.set_hovered(hit);
-                    if self.state.phase() != NotchPhase::Hidden {
-                        self.dirty = true;
-                    }
+                    self.dirty = true;
                 }
                 if self.state.phase() == NotchPhase::Expanded {
                     if let Some(idx) = self.pointer.on_move((x_dip, y_dip)) {
@@ -281,6 +311,7 @@ impl AppContext<'_> {
                     AppEvent::PointerLeave | AppEvent::OutsideClick | AppEvent::DragEnter
                 ) {
                     self.pointer.clear();
+                    self.clear_hover(true);
                 }
                 self.dispatch_state_event(other);
             }
@@ -326,10 +357,14 @@ impl AppContext<'_> {
 
         if self.state.phase() == NotchPhase::Hidden {
             self.pointer.clear();
-            self.hovered = None;
-            self.renderer.set_hovered(None);
-        } else if visual_changed {
-            self.dirty = true;
+            self.clear_hover(false);
+        } else {
+            if phase_changed && self.state.phase() == NotchPhase::Compact {
+                self.needs_idle_trim = true;
+            }
+            if visual_changed {
+                self.dirty = true;
+            }
         }
 
         self.execute_actions(actions);
@@ -348,6 +383,7 @@ impl AppContext<'_> {
                     }
                     self.window
                         .set_raw_input_enabled(self.state.raw_input_should_be_active());
+                    self.clear_hover(true);
                     self.dirty = true;
                 }
                 UiAction::SendMediaCommand(cmd) => {
@@ -423,6 +459,16 @@ impl AppContext<'_> {
             self.window.set_visible(true);
             self.pending_show = false;
         }
+        let is_compact_idle =
+            self.state.phase() == NotchPhase::Compact && !self.state.needs_animation_tick();
+        if self.needs_idle_trim && is_compact_idle {
+            let now_ms = self.now_ms();
+            if should_trim_working_set(self.last_trim_ms, now_ms, is_compact_idle) {
+                trim_idle_working_set();
+                self.last_trim_ms = Some(now_ms);
+                self.needs_idle_trim = false;
+            }
+        }
     }
 }
 
@@ -488,6 +534,8 @@ fn run() -> Result<()> {
         last_layout: LayoutSnapshot::default(),
         hovered: None,
         pointer: PointerTracker::default(),
+        last_trim_ms: None,
+        needs_idle_trim: true,
         dirty: true,
         pending_show: true,
         should_quit: false,
@@ -642,5 +690,15 @@ mod tests {
         assert_eq!(tracker.on_move((106.0, 100.0)), Some(1));
         assert_eq!(tracker.on_move((120.0, 100.0)), None);
         assert_eq!(tracker.on_up(Some(HitTarget::ShelfCard(1))), None);
+    }
+
+    #[test]
+    fn working_set_trim_throttles_to_30s_and_requires_compact_idle() {
+        assert!(!should_trim_working_set(None, 0, false));
+        assert!(should_trim_working_set(None, 0, true));
+        assert!(!should_trim_working_set(Some(1_000), 29_999, true));
+        assert!(!should_trim_working_set(Some(1_000), 30_999, true));
+        assert!(should_trim_working_set(Some(1_000), 31_000, true));
+        assert!(!should_trim_working_set(Some(1_000), 60_000, false));
     }
 }
