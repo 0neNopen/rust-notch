@@ -167,18 +167,22 @@ impl NotchState {
             }
             AppEvent::FilesDropped(paths) => {
                 self.is_drag_hover = false;
-                let added = self.shelf.add_paths(&paths);
-                if !added.is_empty() {
-                    actions.push(UiAction::PersistShelf);
-                    if self.phase == NotchPhase::Expanded
-                        && self.active_tab == ActiveTab::Shelf
-                        && self.icons_requested
-                    {
-                        actions.push(UiAction::LoadShelfIcons(added));
+                if self.phase != NotchPhase::Hidden {
+                    let added = self.shelf.add_paths(&paths);
+                    if !added.is_empty() {
+                        actions.push(UiAction::PersistShelf);
+                        if self.phase == NotchPhase::Expanded && self.active_tab == ActiveTab::Shelf
+                        {
+                            if self.icons_requested {
+                                actions.push(UiAction::LoadShelfIcons(added));
+                            }
+                        } else {
+                            self.icons_requested = false;
+                        }
                     }
-                }
-                if self.phase == NotchPhase::Expanded && !self.pointer_inside {
-                    self.pending_collapse_since = Some(now_ms);
+                    if self.phase == NotchPhase::Expanded && !self.pointer_inside {
+                        self.pending_collapse_since = Some(now_ms);
+                    }
                 }
             }
             AppEvent::IconLoaded { path, .. } => {
@@ -291,6 +295,7 @@ impl NotchState {
             self.pending_collapse_since = None;
             self.is_drag_hover = false;
             self.pointer_inside = false;
+            self.expand_spring = Spring1D::new(0.0);
         } else if self.phase == NotchPhase::Hidden {
             self.phase = NotchPhase::Compact;
         }
@@ -348,9 +353,10 @@ impl NotchState {
     }
 
     pub fn needs_animation_tick(&self) -> bool {
-        !self.expand_spring.is_settled()
-            || self.pending_hover_since.is_some()
-            || self.pending_collapse_since.is_some()
+        self.phase != NotchPhase::Hidden
+            && (!self.expand_spring.is_settled()
+                || self.pending_hover_since.is_some()
+                || self.pending_collapse_since.is_some())
     }
 
     pub fn shelf(&self) -> &ShelfStore {
@@ -615,5 +621,76 @@ mod tests {
             .entries()
             .iter()
             .any(|e| !e.display_name.is_ascii()));
+    }
+
+    #[test]
+    fn files_dropped_guarded_when_hidden_and_reloads_icons_after_other_tab_drop() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let hidden_drop = dir.path().join("hidden.txt");
+        let late = dir.path().join("late.txt");
+        std::fs::write(&first, b"1").unwrap();
+        std::fs::write(&hidden_drop, b"h").unwrap();
+        std::fs::write(&late, b"2").unwrap();
+
+        // Prime icons_requested = true on an initial Shelf expansion.
+        let mut state = NotchState::new(AppConfig::default(), ShelfStore::empty_in_memory());
+        state.handle_event(AppEvent::DragEnter, 0);
+        let a1 = state.handle_event(AppEvent::FilesDropped(vec![first.clone()]), 10);
+        assert!(a1.contains(&UiAction::LoadShelfIcons(vec![first.clone()])));
+        state.handle_event(
+            AppEvent::IconLoaded {
+                path: first,
+                width: 16,
+                height: 16,
+                bgra: vec![0; 16 * 16 * 4],
+            },
+            20,
+        );
+
+        // Drop while Hidden must be ignored (no entry added, no PersistShelf / LoadShelfIcons).
+        state.handle_event(AppEvent::FullscreenChanged(true), 30);
+        assert_eq!(state.phase(), NotchPhase::Hidden);
+        let hidden_actions = state.handle_event(AppEvent::FilesDropped(vec![hidden_drop]), 40);
+        assert!(hidden_actions.is_empty());
+        assert_eq!(state.shelf().entries().len(), 1);
+
+        // Unhide, expand onto Music, drop a new file, then switch back to Shelf.
+        state.handle_event(AppEvent::FullscreenChanged(false), 50);
+        state.handle_event(AppEvent::SelectTab(ActiveTab::Music), 60);
+        state.handle_event(AppEvent::PointerEnter, 70);
+        state.handle_event(AppEvent::Tick, 200);
+        assert_eq!(state.phase(), NotchPhase::Expanded);
+        assert_eq!(state.active_tab(), ActiveTab::Music);
+
+        let drop_actions = state.handle_event(AppEvent::FilesDropped(vec![late.clone()]), 210);
+        assert!(drop_actions.contains(&UiAction::PersistShelf));
+        assert!(!drop_actions
+            .iter()
+            .any(|a| matches!(a, UiAction::LoadShelfIcons(_))));
+
+        let switch_actions = state.handle_event(AppEvent::SelectTab(ActiveTab::Shelf), 220);
+        assert!(switch_actions.contains(&UiAction::LoadShelfIcons(vec![late])));
+    }
+
+    #[test]
+    fn hiding_while_expanded_snaps_spring_to_zero_and_stops_ticks() {
+        let mut state = NotchState::new(AppConfig::default(), ShelfStore::empty_in_memory());
+        state.handle_event(AppEvent::DragEnter, 0);
+        for step in 1..=120 {
+            state.handle_event(AppEvent::Tick, step * 16);
+        }
+        assert_eq!(state.phase(), NotchPhase::Expanded);
+        assert!((state.expand_progress() - 1.0).abs() < 0.01);
+
+        state.handle_event(AppEvent::FullscreenChanged(true), 2000);
+        assert_eq!(state.phase(), NotchPhase::Hidden);
+        assert_eq!(state.expand_progress(), 0.0);
+        assert!(!state.needs_animation_tick());
+
+        state.handle_event(AppEvent::FullscreenChanged(false), 2100);
+        assert_eq!(state.phase(), NotchPhase::Compact);
+        assert_eq!(state.expand_progress(), 0.0);
+        assert!(!state.needs_animation_tick());
     }
 }
