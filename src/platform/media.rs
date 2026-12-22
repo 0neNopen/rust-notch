@@ -2,10 +2,11 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use windows::core::Interface;
+use windows::core::{Error, Interface, Result as WinResult, RuntimeType, HRESULT};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Imaging::{
     BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
@@ -23,6 +24,7 @@ use windows::Storage::Streams::{
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 use crate::core::events::{AppEvent, MediaCommand};
 use crate::core::state::MediaState;
@@ -32,19 +34,114 @@ use crate::platform::window::WM_APP_WAKE;
 /// At 128×128 BGRA8 premultiplied, each thumbnail occupies at most 64 KiB.
 const MAX_THUMBNAIL_DIM: u32 = 128;
 
-struct ComMtaGuard(bool);
+/// Maximum time to wait for a single WinRT SMTC/imaging async operation before canceling.
+const ASYNC_OP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Poll interval used while waiting on a WinRT async operation so shutdown cancels promptly.
+const ASYNC_POLL_SLICE: Duration = Duration::from_millis(50);
+
+fn check_com_init_hresult(hr: HRESULT) -> WinResult<()> {
+    if hr.is_ok() {
+        Ok(())
+    } else {
+        Err(Error::from_hresult(hr))
+    }
+}
+
+struct ComMtaGuard;
 
 impl ComMtaGuard {
-    fn init_mta() -> Self {
+    fn init_mta() -> WinResult<Self> {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self(hr.is_ok())
+        check_com_init_hresult(hr)?;
+        Ok(Self)
     }
 }
 
 impl Drop for ComMtaGuard {
     fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
+        unsafe { CoUninitialize() };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncWaitOutcome {
+    Completed,
+    Cancelled,
+    TimedOut,
+}
+
+fn wait_with_stop(
+    state: &(Mutex<bool>, Condvar),
+    stop: &AtomicBool,
+    timeout: Duration,
+    poll_slice: Duration,
+) -> AsyncWaitOutcome {
+    let deadline = Instant::now() + timeout;
+    let (lock, cv) = state;
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if *done {
+            return AsyncWaitOutcome::Completed;
+        }
+        if stop.load(Ordering::Acquire) {
+            return AsyncWaitOutcome::Cancelled;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return AsyncWaitOutcome::TimedOut;
+        }
+        let wait_for = (deadline - now).min(poll_slice);
+        let (guard, _timeout_res) = cv
+            .wait_timeout(done, wait_for)
+            .unwrap_or_else(|e| e.into_inner());
+        done = guard;
+    }
+}
+
+/// Waits for a WinRT `IAsyncOperation<T>` up to `timeout`, canceling and returning `None`
+/// if `stop` becomes `true` or the timeout elapses.
+fn wait_async_op<T>(op: &IAsyncOperation<T>, stop: &AtomicBool, timeout: Duration) -> Option<T>
+where
+    T: RuntimeType + 'static,
+{
+    if stop.load(Ordering::Acquire) {
+        let _ = op.Cancel();
+        return None;
+    }
+
+    match op.Status().ok()? {
+        AsyncStatus::Completed => return op.GetResults().ok(),
+        AsyncStatus::Canceled | AsyncStatus::Error => return None,
+        AsyncStatus::Started => {}
+        _ => return None,
+    }
+
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let handler_state = Arc::clone(&state);
+    let handler = AsyncOperationCompletedHandler::<T>::new(move |_sender, _status| {
+        let (lock, cv) = &*handler_state;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cv.notify_all();
+        Ok(())
+    });
+
+    if op.SetCompleted(&handler).is_err() {
+        return match op.Status().ok()? {
+            AsyncStatus::Completed => op.GetResults().ok(),
+            _ => None,
+        };
+    }
+
+    match wait_with_stop(&state, stop, timeout, ASYNC_POLL_SLICE) {
+        AsyncWaitOutcome::Completed => match op.Status().ok()? {
+            AsyncStatus::Completed => op.GetResults().ok(),
+            _ => None,
+        },
+        AsyncWaitOutcome::Cancelled | AsyncWaitOutcome::TimedOut => {
+            let _ = op.Cancel();
+            None
         }
     }
 }
@@ -258,18 +355,24 @@ fn send_worker_msg(tx_cmd: &Arc<Mutex<Sender<WorkerMsg>>>, msg: WorkerMsg) {
     }
 }
 
-fn decode_thumbnail(thumb_ref: &IRandomAccessStreamReference) -> Option<(u32, u32, Vec<u8>)> {
-    let stream = thumb_ref.OpenReadAsync().ok()?.join().ok()?;
-    let decoded = decode_thumbnail_stream(&stream);
+fn decode_thumbnail(
+    thumb_ref: &IRandomAccessStreamReference,
+    stop: &AtomicBool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let stream_op = thumb_ref.OpenReadAsync().ok()?;
+    let stream = wait_async_op(&stream_op, stop, ASYNC_OP_TIMEOUT)?;
+    let decoded = decode_thumbnail_stream(&stream, stop);
     let _ = stream.Close();
     decoded
 }
 
 fn decode_thumbnail_stream(
     stream: &IRandomAccessStreamWithContentType,
+    stop: &AtomicBool,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let ras: IRandomAccessStream = stream.cast().ok()?;
-    let decoder = BitmapDecoder::CreateAsync(&ras).ok()?.join().ok()?;
+    let decoder_op = BitmapDecoder::CreateAsync(&ras).ok()?;
+    let decoder = wait_async_op(&decoder_op, stop, ASYNC_OP_TIMEOUT)?;
 
     let raw_w = decoder.PixelWidth().ok()?;
     let raw_h = decoder.PixelHeight().ok()?;
@@ -294,7 +397,7 @@ fn decode_thumbnail_stream(
             .ok()?;
     }
 
-    let pixel_provider = decoder
+    let pixel_op = decoder
         .GetPixelDataTransformedAsync(
             BitmapPixelFormat::Bgra8,
             BitmapAlphaMode::Premultiplied,
@@ -302,9 +405,8 @@ fn decode_thumbnail_stream(
             ExifOrientationMode::RespectExifOrientation,
             ColorManagementMode::DoNotColorManage,
         )
-        .ok()?
-        .join()
         .ok()?;
+    let pixel_provider = wait_async_op(&pixel_op, stop, ASYNC_OP_TIMEOUT)?;
 
     let pixel_array = pixel_provider.DetachPixelData().ok()?;
     let expected_len = (out_w as usize)
@@ -457,7 +559,10 @@ impl MediaRuntime {
             };
             return self.emit_if_changed(tx, fallback);
         };
-        let Ok(props) = props_op.join() else {
+        let Some(props) = wait_async_op(&props_op, stop, ASYNC_OP_TIMEOUT) else {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
             if self.thumb_cache.current_track.is_none() {
                 return self.emit_if_changed(
                     tx,
@@ -493,7 +598,7 @@ impl MediaRuntime {
         self.thumb_cache.begin_track(identity.clone());
         if should_decode {
             if let Ok(thumb_ref) = props.Thumbnail() {
-                if let Some((width, height, bgra)) = decode_thumbnail(&thumb_ref) {
+                if let Some((width, height, bgra)) = decode_thumbnail(&thumb_ref, stop) {
                     if stop.load(Ordering::Acquire) {
                         return false;
                     }
@@ -510,6 +615,8 @@ impl MediaRuntime {
                     ) {
                         return false;
                     }
+                } else if stop.load(Ordering::Acquire) {
+                    return false;
                 }
             }
         }
@@ -584,16 +691,26 @@ fn run_media_thread(
 ) {
     // Declare COM guard first so `runtime` (session tokens) and `manager_sub`
     // (manager token) drop before `CoUninitialize`.
-    let _com = ComMtaGuard::init_mta();
-
-    let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .and_then(|op| op.join())
-    {
-        Ok(manager) => manager,
+    let _com = match ComMtaGuard::init_mta() {
+        Ok(guard) => guard,
         Err(err) => {
-            tracing::warn!(?err, "failed to acquire SMTC session manager");
+            tracing::warn!(?err, "failed to initialize COM MTA on media worker thread");
             return;
         }
+    };
+
+    let manager_op = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
+        Ok(op) => op,
+        Err(err) => {
+            tracing::warn!(?err, "failed to request SMTC session manager");
+            return;
+        }
+    };
+    let Some(manager) = wait_async_op(&manager_op, &stop, ASYNC_OP_TIMEOUT) else {
+        if !stop.load(Ordering::Acquire) {
+            tracing::warn!("timed out or failed acquiring SMTC session manager");
+        }
+        return;
     };
     if stop.load(Ordering::Acquire) {
         return;
@@ -848,6 +965,99 @@ mod tests {
         assert_eq!(refreshes, 2);
         assert_eq!(handled_cmds, vec![MediaCommand::TogglePlayPause]);
         assert!(rx_evt.try_recv().is_ok());
+    }
+
+    #[test]
+    fn wait_with_stop_handles_completion_stop_and_timeout() {
+        // Already completed returns immediately even when stop is true.
+        let done_state = (Mutex::new(true), Condvar::new());
+        let stop_true = AtomicBool::new(true);
+        assert_eq!(
+            wait_with_stop(
+                &done_state,
+                &stop_true,
+                Duration::from_millis(500),
+                Duration::from_millis(10)
+            ),
+            AsyncWaitOutcome::Completed
+        );
+
+        // Stop flag set mid-wait interrupts promptly before timeout.
+        let stop_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop_flag);
+        let start = Instant::now();
+        let setter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            worker_stop.store(true, Ordering::Release);
+        });
+        let outcome = wait_with_stop(
+            &stop_state,
+            &stop_flag,
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+        );
+        setter.join().unwrap();
+        assert_eq!(outcome, AsyncWaitOutcome::Cancelled);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // Unsignaled operation times out promptly at deadline.
+        let hang_state = (Mutex::new(false), Condvar::new());
+        let stop_false = AtomicBool::new(false);
+        let hang_start = Instant::now();
+        assert_eq!(
+            wait_with_stop(
+                &hang_state,
+                &stop_false,
+                Duration::from_millis(40),
+                Duration::from_millis(10)
+            ),
+            AsyncWaitOutcome::TimedOut
+        );
+        assert!(hang_start.elapsed() >= Duration::from_millis(35));
+
+        // Background completion wakes Condvar and returns Completed.
+        let wake_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake_clone = Arc::clone(&wake_state);
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let (lock, cv) = &*wake_clone;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        });
+        assert_eq!(
+            wait_with_stop(
+                &wake_state,
+                &stop_false,
+                Duration::from_secs(1),
+                Duration::from_millis(200)
+            ),
+            AsyncWaitOutcome::Completed
+        );
+        waker.join().unwrap();
+    }
+
+    #[test]
+    fn com_mta_guard_accepts_ok_and_rejects_failure_hresults() {
+        assert!(check_com_init_hresult(HRESULT(0)).is_ok()); // S_OK
+        assert!(check_com_init_hresult(HRESULT(1)).is_ok()); // S_FALSE
+        let rpc_changed = HRESULT(0x8001_0106u32 as i32); // RPC_E_CHANGED_MODE
+        let err = check_com_init_hresult(rpc_changed).expect_err("expected COM error");
+        assert_eq!(err.code(), rpc_changed);
+
+        // Verify real thread conflict: initializing STA then attempting MTA returns Err cleanly.
+        let code = thread::spawn(|| {
+            use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+            let sta_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let mta_res = ComMtaGuard::init_mta();
+            if sta_hr.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+            mta_res.err().map(|e| e.code())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(code, Some(rpc_changed));
     }
 
     #[test]
