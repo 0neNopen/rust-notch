@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
     D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     D2D1_STROKE_TRANSFORM_TYPE_NORMAL, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
@@ -58,6 +59,15 @@ use crate::ui::theme::{ColorRgba, Theme};
 /// Default maximum number of cached icon / album-art bitmaps kept in GPU memory.
 pub const ICON_CACHE_CAPACITY: usize = 64;
 
+/// Maximum combined GPU + retained CPU backup byte budget for cached bitmaps (8 MiB).
+pub const MAX_CACHE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum allowed width or height in pixels for a single uploaded bitmap.
+pub const MAX_SINGLE_BITMAP_DIM: u32 = 1024;
+
+/// Maximum allowed byte size for a single uploaded BGRA8 bitmap (4 MiB = 1024x1024x4).
+pub const MAX_SINGLE_BITMAP_BYTES: usize = 4 * 1024 * 1024;
+
 /// Maximum per-bitmap CPU backup size retained for automatic restoration after device loss.
 const MAX_RETAINED_BITMAP_BYTES: usize = 512 * 1024;
 
@@ -90,42 +100,81 @@ macro_rules! identity_matrix {
 
 const BASE_DPI: f32 = 96.0;
 
-/// Tracks least-recently-used ordering for uploaded icon and album-art bitmaps.
+/// Tracks least-recently-used ordering and byte usage for uploaded icon and album-art bitmaps.
 #[derive(Debug, Clone)]
 pub struct IconCacheTracker {
     capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    sizes: HashMap<String, usize>,
     order: VecDeque<String>,
 }
 
 impl IconCacheTracker {
     pub fn new(capacity: usize) -> Self {
+        Self::with_byte_budget(capacity, usize::MAX)
+    }
+
+    pub fn with_byte_budget(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity,
+            max_bytes,
+            total_bytes: 0,
+            sizes: HashMap::new(),
             order: VecDeque::new(),
         }
     }
 
-    /// Marks `key` as most-recently used and returns any keys evicted to enforce capacity.
+    /// Marks `key` as most-recently used without changing its recorded byte size,
+    /// returning any keys evicted to enforce capacity or byte limits.
     pub fn touch(&mut self, key: &str) -> Vec<String> {
-        if self.capacity == 0 {
+        let bytes = self.sizes.get(key).copied().unwrap_or(0);
+        self.record(key, bytes)
+    }
+
+    /// Inserts or updates `key` with accounted size `bytes`, promotes it to most-recently used,
+    /// and returns any keys evicted to enforce `capacity` and `max_bytes`.
+    pub fn record(&mut self, key: &str, bytes: usize) -> Vec<String> {
+        if self.capacity == 0 || bytes > self.max_bytes {
             return Vec::new();
         }
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
+        if let Some(prev_bytes) = self.sizes.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
         }
-        self.order.push_back(key.to_string());
+        let owned = key.to_string();
+        self.order.push_back(owned.clone());
+        self.sizes.insert(owned, bytes);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
 
         let mut evicted = Vec::new();
-        while self.order.len() > self.capacity {
+        while self.order.len() > self.capacity || self.total_bytes > self.max_bytes {
             if let Some(oldest) = self.order.pop_front() {
+                if let Some(old_bytes) = self.sizes.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                }
                 evicted.push(oldest);
             }
         }
         evicted
     }
 
+    /// Removes `key` from tracking and releases its accounted byte usage.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let Some(prev_bytes) = self.sizes.remove(key) else {
+            return false;
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        true
+    }
+
     pub fn contains(&self, key: &str) -> bool {
-        self.order.iter().any(|k| k == key)
+        self.sizes.contains_key(key)
     }
 
     pub fn len(&self) -> usize {
@@ -135,6 +184,30 @@ impl IconCacheTracker {
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+}
+
+/// Validates uploaded BGRA8 bitmap dimensions and buffer size against safety caps.
+/// Returns the exact byte length (`width * height * 4`) when valid.
+pub fn validate_bitmap_upload(width: u32, height: u32, byte_len: usize) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_SINGLE_BITMAP_DIM || height > MAX_SINGLE_BITMAP_DIM
+    {
+        return None;
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))? as usize;
+    if expected > MAX_SINGLE_BITMAP_BYTES || byte_len < expected {
+        return None;
+    }
+    Some(expected)
 }
 
 /// Pure vertex description of the concave top-edge notch silhouette in logical DIPs.
@@ -231,9 +304,9 @@ struct BitmapCache {
 }
 
 impl BitmapCache {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, max_bytes: usize) -> Self {
         Self {
-            tracker: IconCacheTracker::new(capacity),
+            tracker: IconCacheTracker::with_byte_budget(capacity, max_bytes),
             entries: HashMap::new(),
         }
     }
@@ -246,17 +319,19 @@ impl BitmapCache {
         height: u32,
         bgra_premul: &[u8],
     ) {
-        if key.is_empty() || width == 0 || height == 0 {
+        if key.is_empty() {
             return;
         }
-        let Some(expected) = width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(4))
-        else {
+        let Some(expected_usize) = validate_bitmap_upload(width, height, bgra_premul.len()) else {
             return;
         };
-        let expected_usize = expected as usize;
-        if bgra_premul.len() < expected_usize {
+        let cpu_bytes = if expected_usize <= MAX_RETAINED_BITMAP_BYTES {
+            expected_usize
+        } else {
+            0
+        };
+        let entry_bytes = expected_usize.saturating_add(cpu_bytes);
+        if entry_bytes > self.tracker.max_bytes() {
             return;
         }
         let slice = &bgra_premul[..expected_usize];
@@ -268,13 +343,13 @@ impl BitmapCache {
             }
         };
 
-        let pixels = if expected_usize <= MAX_RETAINED_BITMAP_BYTES {
+        let pixels = if cpu_bytes > 0 {
             Some(slice.to_vec())
         } else {
             None
         };
 
-        let evicted = self.tracker.touch(key);
+        let evicted = self.tracker.record(key, entry_bytes);
         for old_key in evicted {
             self.entries.remove(&old_key);
         }
@@ -298,22 +373,42 @@ impl BitmapCache {
     }
 
     fn clear_gpu_handles(&mut self) {
-        for entry in self.entries.values_mut() {
+        let mut drop_keys = Vec::new();
+        for (key, entry) in self.entries.iter_mut() {
             entry.bitmap = None;
+            if entry.pixels.is_none() {
+                drop_keys.push(key.clone());
+            }
+        }
+        for key in drop_keys {
+            self.entries.remove(&key);
+            self.tracker.remove(&key);
         }
     }
 
     fn reupload_retained(&mut self, ctx: &ID2D1DeviceContext) {
-        for entry in self.entries.values_mut() {
+        let mut failed_keys = Vec::new();
+        for (key, entry) in self.entries.iter_mut() {
             if let Some(pixels) = entry.pixels.as_deref() {
                 match create_bgra_bitmap(ctx, entry.width, entry.height, pixels) {
                     Ok(bmp) => entry.bitmap = Some(bmp),
                     Err(err) => {
-                        tracing::warn!(?err, "failed to restore cached bitmap after device reset");
+                        tracing::warn!(
+                            key,
+                            ?err,
+                            "failed to restore cached bitmap after device reset"
+                        );
                         entry.bitmap = None;
+                        failed_keys.push(key.clone());
                     }
                 }
+            } else {
+                failed_keys.push(key.clone());
             }
+        }
+        for key in failed_keys {
+            self.entries.remove(&key);
+            self.tracker.remove(&key);
         }
     }
 }
@@ -515,7 +610,7 @@ impl Renderer {
             tabular_typography,
             font_family_utf16,
             text_formats,
-            bitmap_cache: BitmapCache::new(ICON_CACHE_CAPACITY),
+            bitmap_cache: BitmapCache::new(ICON_CACHE_CAPACITY, MAX_CACHE_TOTAL_BYTES),
             gpu: Some(gpu),
         })
     }
@@ -529,57 +624,67 @@ impl Renderer {
 
         let size_changed = safe_w != self.width_px || safe_h != self.height_px;
         let dpi_changed = (safe_dpi - self.dpi_scale).abs() > f32::EPSILON;
-        self.width_px = safe_w;
-        self.height_px = safe_h;
-        self.dpi_scale = safe_dpi;
 
-        if !size_changed && !dpi_changed {
+        if self.gpu.is_none() {
+            self.width_px = safe_w;
+            self.height_px = safe_h;
+            self.dpi_scale = safe_dpi;
+            return self.recreate_gpu_resources();
+        }
+
+        let needs_target =
+            size_changed || self.gpu.as_ref().is_some_and(|g| g.target_bitmap.is_none());
+        if !needs_target && !dpi_changed {
             return Ok(());
         }
 
-        let Some(gpu) = self.gpu.as_mut() else {
-            return self.recreate_gpu_resources();
-        };
+        if needs_target {
+            let result = {
+                let gpu = self.gpu.as_mut().expect("gpu checked above");
+                // Release all backbuffer references before calling ResizeBuffers.
+                unsafe {
+                    gpu.d2d_context.SetTarget(None);
+                }
+                gpu.target_bitmap = None;
 
-        if size_changed {
-            // Release all backbuffer references before calling ResizeBuffers.
-            unsafe {
-                gpu.d2d_context.SetTarget(None);
-            }
-            gpu.target_bitmap = None;
-
-            let hr = unsafe {
-                gpu.swap_chain.ResizeBuffers(
-                    2,
-                    safe_w,
-                    safe_h,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )
+                unsafe {
+                    gpu.swap_chain.ResizeBuffers(
+                        2,
+                        safe_w,
+                        safe_h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                }
+                .and_then(|()| create_target_bitmap(&gpu.swap_chain, &gpu.d2d_context, safe_dpi))
+                .map(|target| {
+                    unsafe {
+                        gpu.d2d_context.SetTarget(&target);
+                    }
+                    gpu.target_bitmap = Some(target);
+                })
             };
-            if let Err(err) = hr {
+
+            if let Err(err) = result {
                 if is_device_lost_hr(err.code()) {
+                    self.width_px = safe_w;
+                    self.height_px = safe_h;
+                    self.dpi_scale = safe_dpi;
                     return self.recreate_gpu_resources();
                 }
+                // Keep previous committed dimensions so retrying with the same size re-runs resize.
                 return Err(err);
             }
-
-            let target = match create_target_bitmap(&gpu.swap_chain, &gpu.d2d_context, safe_dpi) {
-                Ok(bmp) => bmp,
-                Err(err) if is_device_lost_hr(err.code()) => {
-                    return self.recreate_gpu_resources();
-                }
-                Err(err) => return Err(err),
-            };
-            unsafe {
-                gpu.d2d_context.SetTarget(&target);
-            }
-            gpu.target_bitmap = Some(target);
         }
 
-        unsafe {
-            gpu.d2d_context
-                .SetDpi(BASE_DPI * safe_dpi, BASE_DPI * safe_dpi);
+        self.width_px = safe_w;
+        self.height_px = safe_h;
+        self.dpi_scale = safe_dpi;
+        if let Some(gpu) = self.gpu.as_ref() {
+            unsafe {
+                gpu.d2d_context
+                    .SetDpi(BASE_DPI * safe_dpi, BASE_DPI * safe_dpi);
+            }
         }
         Ok(())
     }
@@ -618,6 +723,12 @@ impl Renderer {
             )?;
         }
 
+        if self.gpu.is_none() {
+            self.recreate_gpu_resources()?;
+        } else if self.gpu.as_ref().is_some_and(|g| g.target_bitmap.is_none()) {
+            self.ensure_target_bitmap()?;
+        }
+
         match self.render_once(state, outline, layout, scale) {
             Ok(()) => Ok(()),
             Err(err) if is_device_lost_hr(err.code()) => {
@@ -627,6 +738,26 @@ impl Renderer {
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn ensure_target_bitmap(&mut self) -> Result<()> {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return self.recreate_gpu_resources();
+        };
+        let target = match create_target_bitmap(&gpu.swap_chain, &gpu.d2d_context, self.dpi_scale) {
+            Ok(bmp) => bmp,
+            Err(err) if is_device_lost_hr(err.code()) => {
+                return self.recreate_gpu_resources();
+            }
+            Err(err) => return Err(err),
+        };
+        unsafe {
+            gpu.d2d_context.SetTarget(&target);
+            gpu.d2d_context
+                .SetDpi(BASE_DPI * self.dpi_scale, BASE_DPI * self.dpi_scale);
+        }
+        gpu.target_bitmap = Some(target);
+        Ok(())
     }
 
     fn recreate_gpu_resources(&mut self) -> Result<()> {
@@ -758,6 +889,7 @@ fn create_gpu_resources(
         d2d_context.SetTarget(&target_bitmap);
         d2d_context.SetDpi(BASE_DPI * dpi_scale, BASE_DPI * dpi_scale);
         d2d_context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        d2d_context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     }
 
     let brush =
@@ -2805,5 +2937,118 @@ mod tests {
         renderer
             .render(&state, &compact_outline, &hidden_layout)
             .expect("render hidden");
+    }
+
+    #[test]
+    fn icon_cache_enforces_total_byte_budget_and_rejects_oversized_bitmaps() {
+        let mut tracker = IconCacheTracker::with_byte_budget(64, 100);
+        assert!(tracker.record("a", 60).is_empty());
+        assert_eq!(tracker.total_bytes(), 60);
+        // Oversized single entry (> max_bytes) is rejected without mutating existing cache.
+        assert!(tracker.record("huge", 120).is_empty());
+        assert!(!tracker.contains("huge"));
+        assert!(tracker.contains("a"));
+        assert_eq!(tracker.total_bytes(), 60);
+
+        // Inserting b (50) evicts oldest a (60) so total stays <= 100.
+        assert_eq!(tracker.record("b", 50), vec!["a".to_string()]);
+        assert!(!tracker.contains("a"));
+        assert!(tracker.contains("b"));
+        assert_eq!(tracker.total_bytes(), 50);
+
+        // Replacing b with smaller size releases difference before checking budget.
+        assert!(tracker.record("b", 30).is_empty());
+        assert_eq!(tracker.total_bytes(), 30);
+        assert!(tracker.record("c", 70).is_empty());
+        assert_eq!(tracker.total_bytes(), 100);
+
+        // Explicit removal decrements accounted bytes.
+        assert!(tracker.remove("b"));
+        assert!(!tracker.remove("b"));
+        assert_eq!(tracker.total_bytes(), 70);
+
+        // validate_bitmap_upload rejects zero, > 1024px dimension, overflow, and truncated buffers.
+        assert_eq!(validate_bitmap_upload(0, 16, 1024), None);
+        assert_eq!(validate_bitmap_upload(1025, 16, 1025 * 16 * 4), None);
+        assert_eq!(validate_bitmap_upload(u32::MAX, 2, usize::MAX), None);
+        assert_eq!(validate_bitmap_upload(4, 4, 63), None);
+        assert_eq!(validate_bitmap_upload(4, 4, 64), Some(64));
+        assert_eq!(
+            validate_bitmap_upload(
+                MAX_SINGLE_BITMAP_DIM,
+                MAX_SINGLE_BITMAP_DIM,
+                MAX_SINGLE_BITMAP_BYTES
+            ),
+            Some(MAX_SINGLE_BITMAP_BYTES)
+        );
+    }
+
+    #[test]
+    fn renderer_uses_grayscale_text_aa_and_recovers_missing_target_on_resize_and_render() {
+        let (tx, _rx) = mpsc::channel();
+        let win = OverlayWindow::create(tx, Theme::MAX_CANVAS_W, Theme::MAX_CANVAS_H)
+            .expect("create overlay window");
+        let (w, h) = win.size_px();
+        let dpi = win.dpi_scale();
+
+        let mut renderer = Renderer::new(win.hwnd(), w, h, dpi).expect("create renderer");
+        let aa_mode = unsafe {
+            renderer
+                .gpu
+                .as_ref()
+                .expect("gpu initialized")
+                .d2d_context
+                .GetTextAntialiasMode()
+        };
+        assert_eq!(aa_mode, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+        let state = NotchState::new(AppConfig::default(), ShelfStore::empty_in_memory());
+        let outline = NotchOutline::from_progress(Theme::MAX_CANVAS_W, 0.0, 1.0);
+        let layout = compute_layout(&state, &outline, 1.0);
+
+        // Simulate a prior non-device-lost resize failure that left target_bitmap = None.
+        {
+            let gpu = renderer.gpu.as_mut().expect("gpu initialized");
+            unsafe {
+                gpu.d2d_context.SetTarget(None);
+            }
+            gpu.target_bitmap = None;
+        }
+        // Calling resize with unchanged dimensions must still rebuild target_bitmap.
+        renderer
+            .resize(w, h, dpi)
+            .expect("resize recovers missing target");
+        assert!(renderer.gpu.as_ref().unwrap().target_bitmap.is_some());
+        renderer
+            .render(&state, &outline, &layout)
+            .expect("render succeeds after resize recovery");
+
+        // Verify render() also self-heals if target_bitmap is None.
+        {
+            let gpu = renderer.gpu.as_mut().expect("gpu initialized");
+            unsafe {
+                gpu.d2d_context.SetTarget(None);
+            }
+            gpu.target_bitmap = None;
+        }
+        renderer
+            .render(&state, &outline, &layout)
+            .expect("render recovers missing target");
+        assert!(renderer.gpu.as_ref().unwrap().target_bitmap.is_some());
+
+        // Verify ghost entries without CPU backup are pruned on clear_gpu_handles.
+        let large_w = 512u32;
+        let large_h = 512u32; // 1 MiB > MAX_RETAINED_BITMAP_BYTES (512 KiB), <= 4 MiB cap.
+        let large_bgra = vec![0u8; (large_w * large_h * 4) as usize];
+        let small_bgra = vec![128u8; 4 * 4 * 4];
+        renderer.upload_rgba_bitmap("small-keep", 4, 4, &small_bgra);
+        renderer.upload_rgba_bitmap("large-ghost", large_w, large_h, &large_bgra);
+        assert!(renderer.bitmap_cache.entries.contains_key("small-keep"));
+        assert!(renderer.bitmap_cache.entries.contains_key("large-ghost"));
+        renderer.bitmap_cache.clear_gpu_handles();
+        assert!(renderer.bitmap_cache.entries.contains_key("small-keep"));
+        assert!(!renderer.bitmap_cache.entries.contains_key("large-ghost"));
+        assert!(!renderer.bitmap_cache.tracker.contains("large-ghost"));
+        assert_eq!(renderer.bitmap_cache.tracker.total_bytes(), 64 + 64);
     }
 }
